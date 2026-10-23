@@ -22,11 +22,13 @@ import {
 
 } from 'lucide-react';
 
-const CURRENT_VERSION = "V14.0.0-alpha11.16.6.5";
+const CURRENT_VERSION = "V14.0.0-alpha11.16.6.6";
 
 const CURRENT_RELEASE_NOTES = [
 
-    '11.16.6.5：新增勞動契約增訂條文。',
+    '11.16.6.6：新增主管／管理員專用天然災害假、獨立未出勤時數與扣薪統計、員工薪資單明細、操作稽核及已鎖薪資月份保護。',
+
+    '11.16.6.5：A版補充協議整合每月3000元全勤獎金、排休及10/1適用說明；跨行匯費不再列為員工扣款。',
 
     '11.16.6.4：薪資預估實領四捨五入至整數元。',
 
@@ -695,6 +697,8 @@ const DEFAULT_LEAVE_TYPES = [
     { id: 'sick', label: '病假', deduct: true }, 
 
     { id: 'personal', label: '事假', deduct: true },
+
+    { id: 'natural_disaster', label: '天然災害假', deduct: true },
 
 ];
 
@@ -4320,7 +4324,7 @@ const CalendarView = ({ currentDate, setCurrentDate, dbData, currentUserInfo, db
 
                     // 休假資料完全保留；有班別者亦不修改。
 
-                    if (existingAssignment?.type === 'LEAVE') return;
+                    if (existingAssignment?.type === 'LEAVE' || existingAssignment?.type === 'ABSENCE') return;
 
                     if (existingAssignment?.shiftCode) return;
 
@@ -4801,6 +4805,90 @@ const getYearlyBalance = (uid, yearToFind) => {
     };
 
     const getAttendanceAnomalyLabel = kind => kind === 'early_leave' ? '早退' : kind === 'late' ? '遲到' : kind === 'other' ? '其他未出勤' : '曠職';
+
+    // 11.16.6.6 天然災害假：僅主管／管理員可登記；不視為曠職、事假或影響全勤。
+
+    const recordNaturalDisasterLeave = async (user, existingAssign) => {
+
+        if (!canManageAttendance || isReadOnly) return alert('僅管理員及主管可登記天然災害假。');
+
+        if (dayData.isClosed) return alert('店休日無需登記天然災害假。');
+
+        if (existingAssign?.type === 'LEAVE' && ['rostered','official'].includes(existingAssign.leaveType)) return alert('原本排休的員工不另計天然災害假。');
+
+        if (existingAssign && !['WORK','LEAVE'].includes(existingAssign.type)) return alert('此日已有其他出勤異常，請先更正原紀錄。');
+
+        const originalShiftCode = existingAssign?.shiftCode || '';
+
+        const originalShift = getShiftDefinition(originalShiftCode);
+
+        if (!originalShift) return alert('請先排定當日班別，才能依原排班工時登記天然災害假。');
+
+        const scheduledHours = Number(originalShift.hours || 0);
+
+        if (!(scheduledHours > 0)) return alert('原班別沒有有效的計薪時數。');
+
+        const raw = window.prompt(`登記 ${user.name} ${dateStr} 天然災害假\n原班別：${originalShiftCode}／${scheduledHours}H\n請輸入未出勤時數（0.5H 單位，未滿無條件進位）：`, String(scheduledHours));
+
+        if (raw === null) return;
+
+        if (!String(raw).trim() || !Number.isFinite(Number(raw)) || Number(raw) <= 0) return alert('請輸入大於 0 的有效時數。');
+
+        const leaveHours = ceilToHalfHour(Number(raw));
+
+        if (leaveHours > scheduledHours) return alert('天然災害未出勤時數不得超過原排班工時。');
+
+        const reason = window.prompt('天然災害名稱／停班公告／備註（可留空）：', existingAssign?.reason || '颱風停班') ?? '';
+
+        if (!window.confirm(`確定登記 ${user.name} ${dateStr} 天然災害假 ${leaveHours}H？\n該時數不支薪，但不影響全勤、特休及補休。`)) return;
+
+        // 已鎖定月份禁止變動，避免薪資快照與班表不一致。
+
+        const monthSnap = await getDoc(doc(db, 'artifacts', appId, 'public', 'data', 'payrolls', monthStr));
+
+        if (monthSnap.exists() && monthSnap.data()?.status === 'locked') return alert('當月薪資已鎖定，請先由管理員解除鎖定後再修改。');
+
+        const entry = { uid:user.uid, type:'LEAVE', leaveType:'natural_disaster', leaveHours,
+
+            shiftCode:originalShiftCode, scheduledHours, reason:reason.trim(),
+
+            recordedAt:Date.now(), recordedByUid:currentUserInfo?.uid || '', recordedByName:currentUserInfo?.name || '主管／管理員' };
+
+        const next = [...(Array.isArray(dayData.assignments) ? dayData.assignments : [])];
+
+        const index = next.findIndex(item => item.uid === user.uid);
+
+        if (index >= 0) next[index] = entry; else next.push(entry);
+
+        await update({ assignments:next });
+
+        await writeAuditLog({ db, appId, actor:currentUserInfo, action:'RECORD_NATURAL_DISASTER_LEAVE', targetType:'attendance', targetId:`${dateStr}_${user.uid}`, detail:{ date:dateStr, employeeName:user.name || '', leaveHours, shiftCode:originalShiftCode, reason:reason.trim() } });
+
+    };
+
+    const cancelNaturalDisasterLeave = async (user, assignment) => {
+
+        if (!canManageAttendance || isReadOnly || assignment?.leaveType !== 'natural_disaster') return;
+
+        const reason = window.prompt('請填寫取消天然災害假原因：', '');
+
+        if (reason === null || !reason.trim()) return alert('必須填寫取消原因。');
+
+        const monthSnap = await getDoc(doc(db, 'artifacts', appId, 'public', 'data', 'payrolls', monthStr));
+
+        if (monthSnap.exists() && monthSnap.data()?.status === 'locked') return alert('當月薪資已鎖定，請先解除鎖定。');
+
+        if (!window.confirm(`確定取消 ${user.name} ${dateStr} 的天然災害假？`)) return;
+
+        const next = (dayData.assignments || []).filter(item => item.uid !== user.uid);
+
+        if (assignment.shiftCode) next.push({ uid:user.uid, type:'WORK', shiftCode:assignment.shiftCode });
+
+        await update({ assignments:next });
+
+        await writeAuditLog({ db, appId, actor:currentUserInfo, action:'CANCEL_NATURAL_DISASTER_LEAVE', targetType:'attendance', targetId:`${dateStr}_${user.uid}`, detail:{ date:dateStr, employeeName:user.name || '', previousHours:assignment.leaveHours, reason:reason.trim() } });
+
+    };
 
     const recordAttendanceAnomaly = async (user, existingAssign) => {
 
@@ -5468,7 +5556,7 @@ const getYearlyBalance = (uid, yearToFind) => {
 
                                   <span className="bg-white/90 px-2 py-0.5 rounded text-xs border shadow-sm font-bold flex items-center gap-1">
 
-                                      🌴 {leaves.find(t=>t.id===assign.leaveType)?.label || '休假'}
+                                      {assign.leaveType === 'natural_disaster' ? '🌀' : '🌴'} {leaves.find(t=>t.id===assign.leaveType)?.label || '休假'}
 
                                       {assign.leaveHours && assign.leaveType !== 'menstrual' && (<span className={`font-mono ${assign.useComp || assign.leaveType === 'annual' ? 'text-indigo-600' : 'text-red-600'}`}>(-{assign.leaveHours}h{assign.useComp || assign.leaveType === 'annual' ? '抵' : '扣'})</span>)}
 
@@ -5480,7 +5568,9 @@ const getYearlyBalance = (uid, yearToFind) => {
 
                               {showSwapBtn && <button onClick={() => requestSwap(currentUserInfo.uid, u.uid, dateStr)} className="bg-white border border-indigo-200 text-indigo-600 px-2 py-1 rounded text-[10px] font-bold shadow-sm hover:bg-indigo-50 flex items-center gap-1"><ArrowRightLeft size={10}/> 換班</button>}
 
-                              {!isReadOnly && isSuperAdmin && <button onClick={()=>cancelLeave(u.uid)} className="text-red-500 hover:text-red-700 bg-white/80 px-2 py-1 rounded text-xs font-bold shadow-sm border border-red-100 flex items-center gap-1 ml-2"><Trash2 size={12}/> 取消</button>}
+                              {!isReadOnly && canManageAttendance && assign.leaveType === 'natural_disaster' && <button onClick={()=>cancelNaturalDisasterLeave(u, assign)} className="text-xs font-bold px-2 py-1 rounded border border-red-200 bg-white text-red-700">取消天災假</button>}
+
+                              {!isReadOnly && isSuperAdmin && assign.leaveType !== 'natural_disaster' && <button onClick={()=>cancelLeave(u.uid)} className="text-red-500 hover:text-red-700 bg-white/80 px-2 py-1 rounded text-xs font-bold shadow-sm border border-red-100 flex items-center gap-1 ml-2"><Trash2 size={12}/> 取消</button>}
 
                           </div>
 
@@ -5564,6 +5654,10 @@ const getYearlyBalance = (uid, yearToFind) => {
 
                               <div className={`w-3 h-3 rounded-full ${userColor.split(' ')[0]} border-2 border-gray-400`}></div>{u.name}
 
+                              {!isReadOnly && canManageAttendance && !isClosed && <button onClick={() => recordNaturalDisasterLeave(u, assign)} className="ml-2 text-[11px] font-black px-2 py-1 rounded bg-cyan-50 text-cyan-800 border border-cyan-300">天然災害假</button>}
+
+                              {assign?.type === 'LEAVE' && assign.leaveType === 'natural_disaster' && !isReadOnly && canManageAttendance && <button onClick={() => cancelNaturalDisasterLeave(u, assign)} className="text-[11px] px-2 py-1 rounded bg-white text-red-700 border border-red-200">取消天災假</button>}
+
                           </div>
 
                           {showSwapBtn && <button onClick={() => requestSwap(currentUserInfo.uid, u.uid, dateStr)} className="bg-indigo-50 text-indigo-600 border border-indigo-200 px-2 py-1 rounded text-xs font-bold shadow-sm flex items-center gap-1 hover:bg-indigo-100"><ArrowRightLeft size={12}/> 換班</button>}
@@ -5646,7 +5740,7 @@ const getYearlyBalance = (uid, yearToFind) => {
 
                           <div className="grid grid-cols-3 gap-2">
 
-                              {leaves.map(lt => {
+                              {leaves.filter(lt => lt.id !== 'natural_disaster').map(lt => {
 
                                   if (lt.id === 'official') return null;
 
@@ -6100,6 +6194,8 @@ const EmployeePayslipView = ({ db, appId, currentUserInfo }) => {
 
                             <div className="p-3 text-red-700"><div className="flex justify-between"><span>出勤異常未出勤 {slip.absenceHours || 0}H</span><b>-{money(slip.absenceDeduction)}</b></div>{Array.isArray(slip.absenceDetails) && slip.absenceDetails.length > 0 && <div className="mt-2 space-y-1 text-xs text-red-600">{slip.absenceDetails.map((item, index) => <div key={`${item.date}-${index}`}>{item.date}｜{item.kind === 'early_leave' ? '早退' : item.kind === 'late' ? '遲到' : item.kind === 'other' ? '其他未出勤' : '曠職'} {item.hours || 0}H{Number(item.actualWorkHours || 0) > 0 ? `｜實際出勤 ${item.actualWorkHours}H` : ''}</div>)}</div>}</div>
 
+                            <div className="p-3 text-cyan-800"><div className="flex justify-between"><span>天然災害未出勤 {slip.naturalDisasterHours || 0}H</span><b>-{money(slip.naturalDisasterDeduction)}</b></div>{Array.isArray(slip.naturalDisasterDetails) && slip.naturalDisasterDetails.map((item,index)=><div key={`disaster-${index}`} className="text-xs mt-1">{item.date}｜{item.hours}H{item.note ? `｜${item.note}` : ''}</div>)}</div>
+
                             <div className="flex justify-between p-3"><span>特休使用</span><b>{slip.annualHours || 0}H／不扣薪</b></div>
 
                             <div className="flex justify-between p-3"><span>其他扣款</span><b>-{money(slip.manualDeduction)}</b></div>
@@ -6338,6 +6434,8 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
                     absenceHours:summary.leaveSummary.absenceHours, absenceDetails:summary.leaveSummary.absenceDetails,
 
+                    naturalDisasterHours:summary.leaveSummary.naturalDisasterHours, naturalDisasterDetails:summary.leaveSummary.naturalDisasterDetails, naturalDisasterDeduction:summary.naturalDisasterDeduction,
+
                     sickDeduction:summary.sickDeduction, menstrualDeduction:summary.menstrualDeduction,
 
                     personalDeduction:summary.personalDeduction, absenceDeduction:summary.absenceDeduction,
@@ -6442,7 +6540,9 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
             'annual-leave': 'annual',
 
-            menstrual: 'menstrual'
+            menstrual: 'menstrual',
+
+            natural_disaster: 'natural_disaster'
 
         };
 
@@ -6465,6 +6565,10 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
             annualHours: 0,
 
             absenceHours: 0,
+
+            naturalDisasterHours: 0,
+
+            naturalDisasterDetails: [],
 
             absenceDetails: [],
 
@@ -6549,6 +6653,14 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
             };
 
  
+
+            if (normalizedLeaveType === 'natural_disaster') {
+
+                summary.naturalDisasterHours += leaveHours;
+
+                summary.naturalDisasterDetails.push(detail);
+
+            }
 
             if (normalizedLeaveType === 'sick') {
 
@@ -6722,6 +6834,8 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
         const absenceDeduction = leaveSummary.absenceHours * hourlyRate;
 
+        const naturalDisasterDeduction = leaveSummary.naturalDisasterHours * hourlyRate;
+
         const gasRecords = gasReceipts?.[monthStr]?.[user.uid] || [];
 
         const gasTotal = gasRecords.reduce((sum, item) => sum + getNumber(item.amount), 0);
@@ -6762,7 +6876,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
         const grossPay = regularPay + totalAdditions;
 
-        const totalDeductions = sickDeduction + menstrualDeduction + personalDeduction + absenceDeduction + manualDeduction + transferFee;
+        const totalDeductions = sickDeduction + menstrualDeduction + personalDeduction + absenceDeduction + naturalDisasterDeduction + manualDeduction + transferFee;
 
         const exactNetPay = grossPay - totalDeductions;
 
@@ -6788,7 +6902,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
             annualUsedYearHours, annualEntitledHours, annualRemainingHours,
 
-            sickDeduction, menstrualDeduction, personalDeduction, absenceDeduction, gasTotal, gasCapped, subsidy,
+            sickDeduction, menstrualDeduction, personalDeduction, absenceDeduction, naturalDisasterDeduction, gasTotal, gasCapped, subsidy,
 
             birthdayBonus, festivalBonus, yearBonus, manualAdjustment, customIncomeItems, customIncomeTotal,
 
@@ -7197,6 +7311,16 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
                                             <div className="text-[10px] text-red-700 mt-1">{summary.leaveSummary.absenceHours} hr × {formatHourlyRate(summary.hourlyRate)} × 100%</div>
 
                                             {summary.leaveSummary.absenceDetails.length > 0 && <div className="mt-2 space-y-1">{summary.leaveSummary.absenceDetails.map(detail => <div key={`absence_${detail.date}_${detail.hours}`} className="text-[10px] text-gray-600 flex justify-between gap-2"><span>{detail.date}｜{detail.kind === 'early_leave' ? '早退' : detail.kind === 'late' ? '遲到' : detail.kind === 'other' ? '其他未出勤' : '曠職'}{detail.actualStart && detail.actualEnd ? `（${detail.actualStart}–${detail.actualEnd}）` : ''}</span><span className="shrink-0">{detail.hours} hr</span></div>)}</div>}
+
+                                        </div>
+
+                                        <div className="bg-cyan-50 rounded-lg p-2 border border-cyan-200">
+
+                                            <div className="flex justify-between text-xs font-bold text-cyan-800"><span>天然災害未出勤：{summary.leaveSummary.naturalDisasterHours} hr</span><span className="text-red-700">-{formatMoney(summary.naturalDisasterDeduction)}</span></div>
+
+                                            <div className="text-[10px] text-cyan-700 mt-1">{summary.leaveSummary.naturalDisasterHours} hr × {formatHourlyRate(summary.hourlyRate)} × 100%｜不影響全勤獎金</div>
+
+                                            {summary.leaveSummary.naturalDisasterDetails.map((detail,index)=><div key={`natural-${index}`} className="text-[10px] text-cyan-800 mt-1">{detail.date}｜{detail.hours} hr{detail.note ? `｜${detail.note}` : ''}</div>)}
 
                                         </div>
 
