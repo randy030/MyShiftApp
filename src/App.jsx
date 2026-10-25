@@ -22,9 +22,11 @@ import {
 
 } from 'lucide-react';
 
-const CURRENT_VERSION = "V14.0.0-alpha11.16.6.6";
+const CURRENT_VERSION = "V14.0.0-alpha11.16.6.7";
 
 const CURRENT_RELEASE_NOTES = [
+
+    '11.16.6.7：遲到與早退改登記異常時間區間；15分鐘級距計算，排除固定休息扣減；本版不顯示更新公告。',
 
     '11.16.6.6：新增主管／管理員專用天然災害假、獨立未出勤時數與扣薪統計、員工薪資單明細、操作稽核及已鎖薪資月份保護。',
 
@@ -833,6 +835,7 @@ const TAIWAN_PUBLIC_HOLIDAYS = [
     { date: '2026-10-26', name: '臺灣光復暨金門古寧頭大捷紀念日補假', type: 'makeup' },
 
     { date: '2026-12-25', name: '行憲紀念日', type: 'national' },
+
 
     // ===== 2027 / 民國116年 =====
 
@@ -4806,6 +4809,7 @@ const getYearlyBalance = (uid, yearToFind) => {
 
     const getAttendanceAnomalyLabel = kind => kind === 'early_leave' ? '早退' : kind === 'late' ? '遲到' : kind === 'other' ? '其他未出勤' : '曠職';
 
+
     // 11.16.6.6 天然災害假：僅主管／管理員可登記；不視為曠職、事假或影響全勤。
 
     const recordNaturalDisasterLeave = async (user, existingAssign) => {
@@ -4890,6 +4894,7 @@ const getYearlyBalance = (uid, yearToFind) => {
 
     };
 
+
     const recordAttendanceAnomaly = async (user, existingAssign) => {
 
         if (!canManageAttendance || isReadOnly) return alert('只有管理員或主管可以登記出勤異常。');
@@ -4910,45 +4915,100 @@ const getYearlyBalance = (uid, yearToFind) => {
 
         if (!absenceKind) return alert('請輸入 1、2、3 或 4。');
 
+
+        // 11.16.6.7：直接輸入異常時間區間；班別起訖時間自動帶入，不以班別計薪工時反推遲到／早退。
+
         let actualStart = shiftDef?.start || '';
 
         let actualEnd = shiftDef?.end || '';
+
+        let anomalyStart = '';
+
+        let anomalyEnd = '';
 
         let actualWorkHours = 0;
 
         let absenceHours = ceilToHalfHour(scheduledHours);
 
-        if (absenceKind !== 'absence') {
+        let actualAbsentMinutes = 0;
 
-            const startInput = window.prompt('實際開始上班時間（HH:MM）：', actualStart || '09:00');
+        if (absenceKind === 'late' || absenceKind === 'early_leave') {
 
-            if (startInput === null) return;
+            if (!shiftDef?.start || !shiftDef?.end) return alert('此班別缺少上下班時間，請先設定班別。');
 
-            const endInput = window.prompt('實際離開／下班時間（HH:MM）：', absenceKind === 'early_leave' ? '12:00' : (actualEnd || '21:00'));
+            if (absenceKind === 'late') {
 
-            if (endInput === null) return;
+                anomalyStart = shiftDef.start;
 
-            const worked = getWorkedHoursFromTimes(startInput, endInput);
+                const input = window.prompt(`遲到時間區間：\n開始 ${anomalyStart}（班別自動帶入）\n請輸入遲到結束時間（HH:MM）：`, existingAssign?.anomalyEnd || shiftDef.start);
 
-            if (worked === null) return alert('時間格式錯誤，請使用 HH:MM，例如 09:00、12:00。');
+                if (input === null) return;
 
-            // 早退採「向前取整到半小時」：12:15→12:00、15:40→15:30。
+                anomalyEnd = input.trim();
 
-            // 遲到則向後取整到半小時；其他未出勤至少依時數無條件進位 0.5H。
+                actualStart = anomalyEnd;
 
-            actualStart = absenceKind === 'late' ? (ceilTimeToHalfHour(startInput) || startInput) : startInput;
+            } else {
 
-            actualEnd = absenceKind === 'early_leave' ? (floorTimeToHalfHour(endInput) || endInput) : endInput;
+                anomalyEnd = shiftDef.end;
 
-            const normalizedWorked = getWorkedHoursFromTimes(actualStart, actualEnd);
+                const input = window.prompt(`早退時間區間：\n結束 ${anomalyEnd}（班別自動帶入）\n請輸入早退開始時間（HH:MM）：`, existingAssign?.anomalyStart || shiftDef.end);
 
-            actualWorkHours = Math.min(scheduledHours, normalizedWorked === null ? worked : normalizedWorked);
+                if (input === null) return;
 
-            absenceHours = Math.max(0, ceilToHalfHour(scheduledHours - actualWorkHours));
+                anomalyStart = input.trim();
 
-            actualWorkHours = Math.max(0, Math.round((scheduledHours - absenceHours) * 2) / 2);
+                actualEnd = anomalyStart;
 
-            if (absenceHours <= 0) return alert('依輸入的實際出勤時間計算，沒有未出勤時數，無需登記異常。');
+            }
+
+            const begin = timeToMinutes(anomalyStart);
+
+            const finish = timeToMinutes(anomalyEnd);
+
+            const shiftBegin = timeToMinutes(shiftDef.start);
+
+            const shiftFinish = timeToMinutes(shiftDef.end);
+
+            if ([begin, finish, shiftBegin, shiftFinish].some(value => value === null)) return alert('時間格式錯誤，請輸入 HH:MM。');
+
+            // 支援跨午夜班別，以班別開始時間為共同基準。
+
+            const relative = value => (value - shiftBegin + 1440) % 1440;
+
+            const totalShiftMinutes = relative(shiftFinish);
+
+            const from = relative(begin);
+
+            const to = relative(finish);
+
+            if (totalShiftMinutes <= 0 || to < from || to > totalShiftMinutes || (absenceKind === 'late' && from !== 0) || (absenceKind === 'early_leave' && to !== totalShiftMinutes)) return alert('異常時間區間必須在原班別時間內，且起點／終點符合班別時間。');
+
+            actualAbsentMinutes = to - from;
+
+            // 遲到 0～15 分鐘為 0H；16～30 分鐘 0.5H；31～45 分鐘 0.75H；依此類推。
+
+            // 早退按每 15 分鐘向上進位；不額外扣除休息 30 分鐘。
+
+            absenceHours = absenceKind === 'late' && actualAbsentMinutes <= 15 ? 0 : Math.ceil(actualAbsentMinutes / 15) * 0.25;
+
+            actualWorkHours = Math.max(0, Math.round((scheduledHours - Math.min(scheduledHours, actualAbsentMinutes / 60)) * 100) / 100);
+
+            if (absenceHours <= 0) return alert('遲到時間在 15 分鐘通融範圍內，考勤時數為 0H，無需登記異常。');
+
+        } else if (absenceKind === 'other') {
+
+            const input = window.prompt('其他未出勤時數（小時）：', '0.5');
+
+            if (input === null) return;
+
+            if (!Number.isFinite(Number(input)) || Number(input) <= 0) return alert('請輸入有效時數。');
+
+            absenceHours = Math.min(scheduledHours, ceilToHalfHour(Number(input)));
+
+            actualAbsentMinutes = Math.round(Number(input) * 60);
+
+            actualWorkHours = Math.max(0, scheduledHours - absenceHours);
 
         }
 
@@ -4958,9 +5018,10 @@ const getYearlyBalance = (uid, yearToFind) => {
 
             ? `${getAttendanceAnomalyLabel(absenceKind)} ${absenceHours} 小時`
 
-            : `實際出勤 ${actualStart}–${actualEnd}（${actualWorkHours}H）\n${getAttendanceAnomalyLabel(absenceKind)}未出勤 ${absenceHours}H`;
+            : `${absenceKind === 'other' ? '其他未出勤' : `${getAttendanceAnomalyLabel(absenceKind)}區間 ${anomalyStart}–${anomalyEnd}`}\n考勤時數 ${absenceHours}H`;
 
         if (!window.confirm(`確定登記 ${user.name} 於 ${dateStr}：\n\n${summary}\n\n未出勤 ${absenceHours}H 將自動帶入當月薪資扣薪。`)) return;
+
 
         const next = Array.isArray(dayData.assignments) ? [...dayData.assignments] : [];
 
@@ -4970,7 +5031,7 @@ const getYearlyBalance = (uid, yearToFind) => {
 
             uid:user.uid, type:'ABSENCE', absenceKind, absenceHours, scheduledHours,
 
-            actualStart, actualEnd, actualWorkHours,
+            actualStart, actualEnd, actualWorkHours, anomalyStart, anomalyEnd, actualAbsentMinutes,
 
             shiftCode, reason:reason.trim(), recordedAt:Date.now(),
 
@@ -4982,9 +5043,10 @@ const getYearlyBalance = (uid, yearToFind) => {
 
         await update({ assignments:next });
 
-        await writeAuditLog({ db, appId, actor:currentUserInfo, action:'RECORD_ATTENDANCE_ANOMALY', targetType:'attendance', targetId:`${dateStr}_${user.uid}`, detail:{ employeeName:user.name || '', date:dateStr, absenceKind, absenceHours, scheduledHours, actualStart, actualEnd, actualWorkHours, shiftCode, reason:reason.trim() } });
+        await writeAuditLog({ db, appId, actor:currentUserInfo, action:'RECORD_ATTENDANCE_ANOMALY', targetType:'attendance', targetId:`${dateStr}_${user.uid}`, detail:{ employeeName:user.name || '', date:dateStr, absenceKind, absenceHours, scheduledHours, actualStart, actualEnd, actualWorkHours, anomalyStart, anomalyEnd, actualAbsentMinutes, shiftCode, reason:reason.trim() } });
 
     };
+
 
     const cancelAttendanceAnomaly = async (user, assignment) => {
 
@@ -5005,6 +5067,7 @@ const getYearlyBalance = (uid, yearToFind) => {
         await writeAuditLog({ db, appId, actor:currentUserInfo, action:'CANCEL_ATTENDANCE_ANOMALY', targetType:'attendance', targetId:`${dateStr}_${user.uid}`, detail:{ employeeName:user.name || '', date:dateStr, previousKind:assignment.absenceKind || 'absence', previousHours:Number(assignment.absenceHours || 0), correctionReason:reason.trim() } });
 
     };
+
 
     const updateShiftCode = (uid, code) => {
 
@@ -5530,7 +5593,7 @@ const getYearlyBalance = (uid, yearToFind) => {
 
                           <div className="flex flex-wrap justify-between items-center gap-2">
 
-                              <div><div className="font-black text-red-800">{u.name}｜{getAttendanceAnomalyLabel(assign.absenceKind)} {assign.absenceHours || 0}H</div><div className="text-xs text-red-600 mt-1">原班別：{assign.shiftCode || '未記錄'}{Number(assign.actualWorkHours || 0) > 0 ? `｜實際出勤 ${assign.actualStart || ''}–${assign.actualEnd || ''}（${assign.actualWorkHours}H）` : ''}{assign.reason ? `｜備註：${assign.reason}` : ''}</div></div>
+                              <div><div className="font-black text-red-800">{u.name}｜{getAttendanceAnomalyLabel(assign.absenceKind)} {assign.absenceHours || 0}H</div><div className="text-xs text-red-600 mt-1">原班別：{assign.shiftCode || '未記錄'}{assign.anomalyStart && assign.anomalyEnd ? `｜異常區間 ${assign.anomalyStart}–${assign.anomalyEnd}` : Number(assign.actualWorkHours || 0) > 0 ? `｜實際出勤 ${assign.actualStart || ''}–${assign.actualEnd || ''}（${assign.actualWorkHours}H）` : ''}{assign.reason ? `｜備註：${assign.reason}` : ''}</div></div>
 
                               {!isReadOnly && canManageAttendance && <button onClick={()=>cancelAttendanceAnomaly(u, assign)} className="text-xs font-black px-3 py-2 rounded-lg bg-white text-red-700 border border-red-200">更正／取消異常</button>}
 
@@ -6156,6 +6219,7 @@ const EmployeePayslipView = ({ db, appId, currentUserInfo }) => {
 
     }, [db, appId, currentUserInfo.uid]);
 
+
     const money = value => { const amount = Number(value || 0); return `$${amount.toLocaleString('zh-TW', { minimumFractionDigits:Number.isInteger(amount) ? 0 : 2, maximumFractionDigits:2 })}`; };
 
     return (
@@ -6215,6 +6279,7 @@ const EmployeePayslipView = ({ db, appId, currentUserInfo }) => {
     );
 
 };
+
 
 // 💰 薪資管理 (PayrollView)
 
@@ -6612,7 +6677,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
             if (assignment.type === 'ABSENCE') {
 
-                const absenceHours = Math.max(0, ceilToHalfHour(Number(assignment.absenceHours || 0)));
+                const absenceHours = Math.max(0, Number(assignment.absenceHours || 0));
 
                 summary.absenceHours += absenceHours;
 
@@ -6620,7 +6685,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
                     date:dateStr, hours:absenceHours, kind:assignment.absenceKind || 'absence',
 
-                    actualStart:assignment.actualStart || '', actualEnd:assignment.actualEnd || '',
+                    actualStart:assignment.actualStart || '', actualEnd:assignment.actualEnd || '', anomalyStart:assignment.anomalyStart || '', anomalyEnd:assignment.anomalyEnd || '',
 
                     actualWorkHours:Number(assignment.actualWorkHours || 0), scheduledHours:Number(assignment.scheduledHours || 0),
 
@@ -6795,6 +6860,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
         return { baseSalary:getNumber(user?.baseSalary ?? (legacyTotal > 3000 ? legacyTotal - 3000 : legacyTotal)), attendanceBonus:getNumber(user?.attendanceBonus ?? (legacyTotal > 3000 ? 3000 : 0)), fixedAllowance:getNumber(user?.fixedAllowance || 0), salaryHistoryId:'legacy', effectiveFrom:'' };
 
     };
+
 
     const getSettlementBase = (user, record = {}) => {
 
@@ -7310,7 +7376,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
                                             <div className="text-[10px] text-red-700 mt-1">{summary.leaveSummary.absenceHours} hr × {formatHourlyRate(summary.hourlyRate)} × 100%</div>
 
-                                            {summary.leaveSummary.absenceDetails.length > 0 && <div className="mt-2 space-y-1">{summary.leaveSummary.absenceDetails.map(detail => <div key={`absence_${detail.date}_${detail.hours}`} className="text-[10px] text-gray-600 flex justify-between gap-2"><span>{detail.date}｜{detail.kind === 'early_leave' ? '早退' : detail.kind === 'late' ? '遲到' : detail.kind === 'other' ? '其他未出勤' : '曠職'}{detail.actualStart && detail.actualEnd ? `（${detail.actualStart}–${detail.actualEnd}）` : ''}</span><span className="shrink-0">{detail.hours} hr</span></div>)}</div>}
+                                            {summary.leaveSummary.absenceDetails.length > 0 && <div className="mt-2 space-y-1">{summary.leaveSummary.absenceDetails.map(detail => <div key={`absence_${detail.date}_${detail.hours}`} className="text-[10px] text-gray-600 flex justify-between gap-2"><span>{detail.date}｜{detail.kind === 'early_leave' ? '早退' : detail.kind === 'late' ? '遲到' : detail.kind === 'other' ? '其他未出勤' : '曠職'}{detail.anomalyStart && detail.anomalyEnd ? `（${detail.anomalyStart}–${detail.anomalyEnd}）` : detail.actualStart && detail.actualEnd ? `（出勤 ${detail.actualStart}–${detail.actualEnd}）` : ''}</span><span className="shrink-0">{detail.hours} hr</span></div>)}</div>}
 
                                         </div>
 
@@ -9180,7 +9246,7 @@ useEffect(() => {
 
         }
 
-        setShowVersionNotice(!hasSeenCurrentVersion);
+        setShowVersionNotice(CURRENT_VERSION === 'V14.0.0-alpha11.16.6.7' ? false : !hasSeenCurrentVersion);
 
     } catch (err) {
 
