@@ -4,7 +4,7 @@ import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import { FieldValue, getFirestore } from 'firebase-admin/firestore';
 
 // ==========================================
-// TEA TOP LINE 接單 V3.8.3 糖冰簡寫、不同規格拆單、預設自取修正版
+// TEA TOP LINE 接單 V3.8.5 奶茶加10元升級鮮奶辨識版
 // 班表 LINE 通知 + 查ID + 飲料訂單解析
 //
 // 目前功能：
@@ -601,6 +601,8 @@ function findToppingsInSegment(segment) {
         new RegExp(`兩份\\s*${escapedAlias}`, 'g'),
         new RegExp(`${escapedAlias}\\s*兩份`, 'g'),
         new RegExp(`${escapedAlias}\\s*2份`, 'g'),
+        new RegExp(`${escapedAlias}\\s*(?:兩|2)\\s*匙`, 'g'),
+        new RegExp(`(?:兩|2)\\s*匙\\s*${escapedAlias}`, 'g'),
       ];
 
       let explicitQty = 0;
@@ -620,7 +622,7 @@ function findToppingsInSegment(segment) {
       // 一般加料只算 1 份。
       // 「珍珠*2」由 quantityAround 視為 2 杯，不在這裡當雙份。
       const normalRegex = new RegExp(
-        `(?:加)?${escapedAlias}(?!\\s*(?:雙份|兩份|2份))`,
+        `(?:加)?${escapedAlias}(?!\\s*(?:雙份|兩份|2份|兩匙|2匙))`,
         'g'
       );
 
@@ -5542,7 +5544,10 @@ function normalizeFulfillment(text) {
     .replaceAll('我等一下拿', '自取')
     .replaceAll('我現在過去', '自取')
     .replaceAll('我去拿', '自取')
-    .replaceAll('自己拿', '自取');
+    .replaceAll('自己拿', '自取')
+    .replaceAll('108杯烏龍鮮奶茶', '108焙烏龍鮮奶茶')
+    .replaceAll('108焙烏龍鮮奶茶', '108焙烏龍鮮奶茶')
+    .replaceAll('清茶', '青茶');
 }
 
 function chineseNumber(value) {
@@ -5588,8 +5593,73 @@ function activeNames() {
   return result.sort((a, b) => b.text.length - a.text.length);
 }
 
+// V3.8.5：找奶茶類可以 +$10 升級鮮奶。
+// 從既有商品主檔推導客人的口語品名，不建立新的售價主檔。
+// 既有「找鮮奶」正式品項優先，不可再次加價。
+const FRESH_MILK_UPGRADE_PRICE = 10;
+
+function freshMilkUpgradeAliases(product) {
+  if (!product.active || product.category !== '找奶茶') return [];
+  const aliases = new Set();
+  const baseNames = [product.name, ...(product.aliases || [])];
+  for (const name of baseNames) {
+    if (name.endsWith('奶茶')) {
+      aliases.add(name.slice(0, -2) + '鮮奶茶');
+    }
+    if (name.endsWith('奶綠')) {
+      aliases.add(name.slice(0, -2) + '鮮奶綠');
+    }
+  }
+  return [...aliases];
+}
+
+function freshMilkUpgradeDisplayName(product, matched) {
+  if (matched && matched.includes('鮮奶')) return matched;
+  if (product.name.endsWith('奶茶')) {
+    return product.name.slice(0, -2) + '鮮奶茶';
+  }
+  if (product.name === '奶茶/奶綠') return '鮮奶茶';
+  return `${product.name}（升級鮮奶）`;
+}
+
+function explicitFreshMilkUpgrade(segment) {
+  return /(?:升級|改成|換成|換|改|用|做成)\s*(?:鮮奶|鮮乳)|(?:鮮奶|鮮乳)\s*(?:升級|取代奶精)/.test(segment);
+}
+
+function freshMilkUpgradeRequest() {
+  return {
+    type: 'fresh_milk_upgrade',
+    label: '升級鮮奶',
+    detail: '原奶茶改鮮奶',
+    qty: 1,
+    unitPrice: FRESH_MILK_UPGRADE_PRICE,
+    subtotal: FRESH_MILK_UPGRADE_PRICE,
+    pricingStatus: 'configured',
+  };
+}
+
 function findProductHits(text) {
   const hits = [];
+
+  // 從「找奶茶」生成口語升級品名，例如粉粿鮮奶茶。
+  // 已在正式主檔的完整名稱（如珍珠鮮奶茶）不可重複升級。
+  const officialNames = new Set(activeNames().map(entry => entry.text));
+  for (const product of PRODUCTS) {
+    for (const name of freshMilkUpgradeAliases(product)) {
+      if (officialNames.has(name)) continue;
+      let pos = 0;
+      while ((pos = text.indexOf(name, pos)) >= 0) {
+        hits.push({
+          pos,
+          len: name.length,
+          matched: name,
+          product,
+          freshMilkUpgrade: true,
+        });
+        pos += name.length;
+      }
+    }
+  }
 
   for (const entry of activeNames()) {
     let pos = 0;
@@ -5668,7 +5738,7 @@ function quantityAround(text, hit) {
       .replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
     const toppingQtyRegex = new RegExp(
-      `(?:加)?${escaped}\\s*(?:[xX×*]\\s*)?(\\d+|[一二兩三四五六七八九十]+)\\s*杯?`
+      `(?:加)?${escaped}(?:\\s*[xX×*]\\s*(\\d+|[一二兩三四五六七八九十]+)\\s*杯?|\\s*(\\d+|[一二兩三四五六七八九十]+)\\s*杯)`
     );
 
     const m = after.match(toppingQtyRegex);
@@ -5684,7 +5754,7 @@ function quantityAround(text, hit) {
         !nearby.includes('兩份') &&
         !nearby.includes('2份')
       ) {
-        const qty = chineseNumber(m[1]);
+        const qty = chineseNumber(m[1] || m[2]);
         if (qty && qty <= 300) return qty;
       }
     }
@@ -5728,10 +5798,15 @@ function quantityFromSegment(
     }
   }
 
-  // 「2杯綠茶」、「綠茶2杯」等原有格式照舊。
+  // 杯數僅可讀取此品項所屬行，禁止下一行的「珍珠兩匙」
+  // 或前一行的 *2 影響本行杯數。
+  const lineBefore = fullText
+    .slice(Math.max(0, hit.pos - 24), hit.pos)
+    .split(/[,，;；\n]/).pop();
+  const scopedText = lineBefore + text;
   return quantityAround(
-    fullText,
-    hit
+    scopedText,
+    { pos: lineBefore.length, len: hit.len }
   );
 }
 
@@ -6043,6 +6118,15 @@ function extractDeliveryMeta(raw) {
     }
   }
 
+  // 允許「外送\n食見生活-東山店」的地標名稱保留下來；
+  // 只當送達地點線索，不當成已核實的街道地址。
+  if (!deliveryNote) {
+    const landmarkMatch = text.match(
+      /(?:^|[，,\n])\s*(?:外送|送到)\s*[，,\n]\s*([^，,\n]{2,40}(?:店|門市|社區|大樓|公司|學校))(?=[，,\n]|$)/
+    );
+    if (landmarkMatch) deliveryNote = landmarkMatch[1].trim();
+  }
+
   if (!deliveryNote) {
     const placeMatch = text.match(
       /(?:^|[，,\s])([\u4e00-\u9fa5A-Za-z0-9]{2,20}(?:新村|社區|大樓|公司|學校|醫院|診所|工廠|門市))(?:[，,\s]|$)/
@@ -6211,7 +6295,7 @@ function parseOrderBlock(raw) {
         ? hits[index + 1].pos
         : text.length;
 
-    const segment = text.slice(hit.pos, nextPos);
+    const segment = text.slice(hit.pos, nextPos).split(',')[0];
     const product = hit.product;
 
     let sugar = sugarFrom(segment) || global.sugar;
@@ -6263,9 +6347,20 @@ function parseOrderBlock(raw) {
         product
       );
 
+    const isFreshMilkUpgrade =
+      product.category === '找奶茶' &&
+      (Boolean(hit.freshMilkUpgrade) || explicitFreshMilkUpgrade(segment));
+    if (isFreshMilkUpgrade) {
+      specialRequests.push(freshMilkUpgradeRequest());
+    }
+
     const item = {
       productId: product.id,
-      name: product.name,
+      name: isFreshMilkUpgrade
+        ? freshMilkUpgradeDisplayName(product, hit.freshMilkUpgrade ? hit.matched : '')
+        : product.name,
+      milkUpgrade: isFreshMilkUpgrade,
+      milkUpgradeBaseProductId: isFreshMilkUpgrade ? product.id : null,
       qty: quantityFromSegment(
         text,
         hit,
@@ -6297,7 +6392,9 @@ function parseOrderBlock(raw) {
     };
 
     item.issues = [
-      ...validateItem(item),
+      ...(String(product.id).startsWith('UNMAPPED:')
+        ? ['商品主檔未設定此品項及售價，請店員確認']
+        : validateItem(item)),
       ...specialRequestIssues(
         specialRequests
       ),
@@ -6434,7 +6531,7 @@ function buildDraftReply(drafts) {
         Number(item.qty || 0);
 
       output.push(
-        `${itemNo}. ${item.name} ${item.size} ×${item.qty}　$${itemSubtotal}`
+        `${itemNo}. ${item.name} ${item.size} ×${item.qty}　${String(item.productId).startsWith('UNMAPPED:') ? '⚠️ 待核價' : '$' + itemSubtotal}`
       );
 
       const specs = [];
@@ -6537,7 +6634,9 @@ function buildDraftReply(drafts) {
       } else {
         hasAnyIssue = true;
         output.push(
-          '🏠 ⚠️ 請補外送地址'
+          draft.deliveryNote
+          ? '🏠 ⚠️ 已記錄地點名稱，完整地址待人工確認'
+          : '🏠 ⚠️ 請補外送地址'
         );
       }
 
@@ -6582,8 +6681,13 @@ function buildDraftReply(drafts) {
   const summary =
     summarizeDrafts(drafts);
 
+  const hasUnpricedProduct = drafts.some(draft =>
+    draft.items.some(item => String(item.productId).startsWith('UNMAPPED:'))
+  );
   output.push(
-    `🥤 ${summary.drinkCount}杯　💰 $${summary.finalTotal}`
+    hasUnpricedProduct
+      ? `🥤 ${summary.drinkCount}杯　💰 已知小計 $${summary.finalTotal}（未含待核價品項）`
+      : `🥤 ${summary.drinkCount}杯　💰 $${summary.finalTotal}`
   );
 
   if (
@@ -6605,7 +6709,9 @@ function buildDraftReply(drafts) {
   if (hasAnyIssue) {
     output.push('');
     output.push(
-      '⚠️ 請補齊上面標示的資料後重新傳送。'
+      hasUnpricedProduct
+        ? '⚠️ 有品項需店員核價，請勿依此金額直接製作或結帳。'
+        : '⚠️ 請補齊上面標示的資料後重新傳送。'
     );
   }
 
