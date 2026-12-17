@@ -4,7 +4,7 @@ import { initializeApp } from 'firebase/app';
 
 import { getAuth, onAuthStateChanged, signInWithPopup, GoogleAuthProvider, signOut } from 'firebase/auth';
 
-import { getFirestore, collection, doc, setDoc, onSnapshot, updateDoc, getDoc, getDocs, addDoc, deleteDoc, arrayUnion } from 'firebase/firestore';
+import { getFirestore, collection, doc, setDoc, onSnapshot, updateDoc, getDoc, getDocs, addDoc, deleteDoc, arrayUnion, query, where } from 'firebase/firestore';
 
 import { 
 
@@ -22,57 +22,9 @@ import {
 
 } from 'lucide-react';
 
-const CURRENT_VERSION = "V14.0.0-alpha11.16.6.7";
+const CURRENT_VERSION = "V14.0.0-alpha11.16.6.8";
 
-const CURRENT_RELEASE_NOTES = [
-
-    '11.16.6.7：遲到與早退改登記異常時間區間；15分鐘級距計算，排除固定休息扣減；本版不顯示更新公告。',
-
-    '11.16.6.6：新增主管／管理員專用天然災害假、獨立未出勤時數與扣薪統計、員工薪資單明細、操作稽核及已鎖薪資月份保護。',
-
-    '11.16.6.5：A版補充協議整合每月3000元全勤獎金、排休及10/1適用說明；跨行匯費不再列為員工扣款。',
-
-    '11.16.6.4：薪資預估實領四捨五入至整數元。',
-
-    '11.16.6.2：修正生理假為半薪扣薪；所有請假時數與出勤異常未出勤時數統一無條件進位至 0.5 小時，早退時間向前取整至半小時（例 12:15→12:00、15:40→15:30）。',
-
-    '11.16.6.3：統一出勤統計與薪資結算基數，生理假明確顯示半薪扣款；薪資金額不做時數式無條件進位；早退／遲到／曠職扣薪明細獨立顯示；恢復月班表「一鍵帶入班別」文字按鈕。',
-
-    '11.16.6.1：主管可登記出勤異常；新增早退／遲到／曠職／其他未出勤，依實際出勤時間自動計算未出勤時數並帶入薪資扣薪與員工薪資單。',
-
-    '細微更新與系統整理。',
-
- '細微更新與系統整理。',
-
- '11.16.2.2：修正版本更新視窗：手機畫面限制最大高度、更新內容可獨立捲動，「我知道了」固定在底部，避免內容過長無法關閉。',
-
- '11.16.2.1：修正 2026／2027 國定假日陣列結尾缺少 ]; 導致 Vercel 建置失敗。',
-
- '11.16.2：內建 2027（民國116年）國定假日／補假，並補正 2026 小年夜（2/15）；年度假日管理可直接切換 2026／2027 查看。',
-
- '11.16.1：補充協議第一、三、五條文字調整；既有改善機會已完成，未來事件仍保留查證與員工陳述。',
-
- '11.16.1：薪資調整改為管理員啟動協商後，必須由員工再次確認，完成雙方確認後才建立 Salary History，並自下一完整薪資月份生效。',
-
- '11.16.1：補休新增時序限制；只能使用請假發生日以前已取得的可用補休，禁止用後來加班產生的補休回溯抵扣較早事假／病假。',
-
- '11.16：補充協議加入雙方簽署／生效狀態、事件查證與最終確認、薪資歷程及下一完整薪資月生效。',
-
- '11.16：生理假薪資修正為半薪，並列入薪資扣薪明細；生理假不影響全勤獎金。',
-
- '修正出勤統計：生理假現在直接顯示本月、年度累計、前 3 日不併病假與第 4 日起併病假。',
-
- '生理假統計改為每月最多 1 日，並顯示年度累計、前 3 日與第 4 日起併入病假之統計。',
-
- '新增 Pre-11.16 歷史資料封存：可一次封存既有薪資、已簽署合約／同意書與盤點紀錄，並保留稽核紀錄。',
-
- '薪資結構改為基本薪資＋全勤獎金＋油資／固定津貼＋自訂加項－扣項，並分開記錄銀行轉帳與現金支付。',
-
- '既有已鎖定薪資與歷史資料不重新計算；11.16 後續改版將以本版封存點為基準。',
-
- '保留 11.15.1 的國定假日／補假紅框標示與年度假日管理。'
-
-];
+const CURRENT_RELEASE_NOTES = ['細微更新與系統整理。'];
 
 const CONTRACT_SCHEME_CUTOFF = '2026-09-27';
 
@@ -242,7 +194,7 @@ const getApproverLineIds = (users = {}) => [...new Set(
 
     Object.values(users || {})
 
-        .filter(u => !u?.isResigned && (u?.role === 'boss' || u?.role === 'supervisor' || u?.isAdmin === true || u?.isManager === true) && u?.lineUserId)
+        .filter(u => !hasExited(u) && (u?.role === 'boss' || u?.role === 'supervisor' || u?.isAdmin === true || u?.isManager === true) && u?.lineUserId)
 
         .map(u => u.lineUserId)
 
@@ -398,39 +350,161 @@ const getDistance = (lat1, lon1, lat2, lon2) => {
 
 };
 
-const getAnnualLeaveDays = (startDateStr) => {
+const taipeiToday = () => new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Taipei',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
 
-    if (!startDateStr) return 0;
+const dateISO = d => `${d.getUTCFullYear()}-${String(d.getUTCMonth()+1).padStart(2,'0')}-${String(d.getUTCDate()).padStart(2,'0')}`;
 
-    const start = new Date(startDateStr);
+const addCalendarMonths = (iso, months) => {
 
-    const now = new Date();
+    const [y,m,d] = String(iso).split('-').map(Number);
 
-    const diffTime = Math.abs(now - start);
+    const first = new Date(Date.UTC(y,m-1+months,1));
 
-    const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+    const last = new Date(Date.UTC(first.getUTCFullYear(),first.getUTCMonth()+1,0)).getUTCDate();
 
-    const diffYears = diffDays / 365.25;
-
-    if (diffYears >= 0.5 && diffYears < 1) return 3;
-
-    if (diffYears >= 1 && diffYears < 2) return 7;
-
-    if (diffYears >= 2 && diffYears < 3) return 10;
-
-    if (diffYears >= 3 && diffYears < 5) return 14;
-
-    if (diffYears >= 5 && diffYears < 10) return 15;
-
-    if (diffYears >= 10) return Math.min(15 + Math.floor(diffYears - 9), 30);
-
-    return 0;
+    first.setUTCDate(Math.min(d,last)); return dateISO(first);
 
 };
 
- 
+const previousDay = iso => dateISO(new Date(Date.parse(iso+'T00:00:00Z')-86400000));
 
-const getAnnualLeaveHours = (startDateStr) => getAnnualLeaveDays(startDateStr) * 8;
+const monthEnd = month => previousDay(addCalendarMonths(month+'-01',1));
+
+const hireDateOf = u => u?.startDate || u?.hireDate || u?.contractStart || '';
+
+const hasExited = (u, date=taipeiToday()) => !!u && (u.resignationDate ? date > u.resignationDate : u.isResigned === true);
+
+const employedOn = (u,date) => !!u && !u.isViewer && !hasExited(u,date) && !!hireDateOf(u) && hireDateOf(u)<=date;
+
+const annualPeriod = (hire, asOf=taipeiToday()) => {
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(hire||'') || !Number.isFinite(Date.parse(hire)) || asOf<hire) return {start:'',end:'',days:0};
+
+    const half=addCalendarMonths(hire,6), first=addCalendarMonths(hire,12);
+
+    if(asOf<half) return {start:hire,end:previousDay(half),days:0};
+
+    if(asOf<first) return {start:half,end:previousDay(first),days:3};
+
+    let y=Number(asOf.slice(0,4))-Number(hire.slice(0,4));
+
+    if(asOf<addCalendarMonths(hire,y*12)) y--;
+
+    const days=y===1?7:y===2?10:y<5?14:y<10?15:Math.min(15+y-9,30);
+
+    return {start:addCalendarMonths(hire,y*12),end:previousDay(addCalendarMonths(hire,(y+1)*12)),days};
+
+};
+
+const getAnnualLeaveDays = (hire, asOf=taipeiToday()) => annualPeriod(hire,asOf).days;
+
+const getAnnualLeaveHours = (hire, asOf=taipeiToday()) => getAnnualLeaveDays(hire,asOf)*8;
+
+const isAnnualAssignment = a => a?.type==='LEAVE' && ['annual','annualleave','annual_leave','annual-leave'].includes(String(a.leaveType||'').toLowerCase());
+
+const annualAccount = (user, shifts, asOf=taipeiToday(), shiftTypes=DEFAULT_SHIFT_TYPES, excludeDate='') => {
+
+    const endEmployment=user?.resignationDate;
+
+    const period=annualPeriod(hireDateOf(user),endEmployment && asOf>endEmployment?endEmployment:asOf);
+
+    const entitlement=period.days*8;
+
+    const used=period.start?Object.entries(shifts||{}).reduce((sum,[date,day])=>{
+
+        if(date===excludeDate || date<period.start || date>period.end || (endEmployment && date>endEmployment) || day?.isClosed) return sum;
+
+        return sum+(day?.assignments||[]).filter(a=>a.uid===user?.uid && isAnnualAssignment(a)).reduce((n,a)=>n+resolveLeaveHours(a,shiftTypes),0);
+
+    },0):0;
+
+    return {...period,entitlement,used,remaining:Math.max(0,entitlement-used)};
+
+};
+
+const annualForMonth = (u,shifts,month,types) => annualAccount(u,shifts,month===taipeiToday().slice(0,7)?taipeiToday():monthEnd(month),types);
+
+const annualExpiryRows = (u,shifts,asOf,types) => {
+
+    const hire=hireDateOf(u); if(!hire) return [];
+
+    const result=[]; let cursor=addCalendarMonths(hire,6);
+
+    for(let i=0;i<80 && cursor<=asOf;i++){
+
+        const a=annualAccount(u,shifts,cursor,types);
+
+        if(!a.end)break;
+
+        const exit=u?.resignationDate;
+
+        const closing=exit&&exit>=a.start&&exit<a.end?exit:a.end;
+
+        if(closing<asOf && a.remaining>0)result.push({...a,closing});
+
+        if(exit && closing===exit)break;
+
+        cursor=dateISO(new Date(Date.parse(a.end+"T00:00:00Z")+86400000));
+
+        if(cursor<=a.start)break;
+
+    }
+
+    return result;
+
+};
+
+const PAY_COMPONENTS = [['dutyAllowance','職務津貼'],['skillAllowance','技能津貼'],['seniorityAllowance','年資津貼'],['performanceBonus','績效獎金'],['overtimePay','加班費']];
+
+const amountOf = v => Number.isFinite(Number(v))?Number(v):0;
+
+const salaryForMonth = (user={},month) => {
+
+    const legacyTotal=amountOf(user.salaryAmount);
+
+    const legacy={baseSalary:amountOf(user.baseSalary??(legacyTotal>3000?legacyTotal-3000:legacyTotal)),attendanceBonus:amountOf(user.attendanceBonus??(legacyTotal>3000?3000:0)),fixedAllowance:amountOf(user.fixedAllowance),...Object.fromEntries(PAY_COMPONENTS.map(([k])=>[k,amountOf(user[k])]))};
+
+    const histories=(user.salaryHistory||[]).filter(x=>x.effectiveFrom && x.effectiveFrom<=month+'-01').sort((a,b)=>String(a.effectiveFrom).localeCompare(String(b.effectiveFrom))||amountOf(a.createdAt)-amountOf(b.createdAt));
+
+    return histories.reduce((v,x)=>({...v,...x,salaryHistoryId:x.id||x.effectiveFrom}),legacy);
+
+};
+
+const salaryCore = x => amountOf(x.baseSalary)+amountOf(x.attendanceBonus)+amountOf(x.fixedAllowance)+['dutyAllowance','skillAllowance','seniorityAllowance'].reduce((n,k)=>n+amountOf(x[k]),0);
+
+const lockedMonth = async (db, appId, month) => (await getDoc(doc(db,'artifacts',appId,'public','data','payrolls',month))).data()?.status==='locked';
+
+const minuteOf = t => /^\d{2}:\d{2}$/.test(t||'') && Number(t.slice(0,2))<24 && Number(t.slice(3))<60 ? Number(t.slice(0,2))*60+Number(t.slice(3)):null;
+
+const punchComparison = (assignment, shiftInfo, input, output, date) => {
+
+    if(!assignment) return {status:['未排班'],late:0,early:0};
+
+    if(assignment.type==='LEAVE') return {status:[input||output?'請假／有打卡待核對':'已排假'],late:0,early:0};
+
+    if(assignment.type==='ABSENCE') return {status:['已登記出勤異常'],late:0,early:0};
+
+    if(!shiftInfo) return {status:['班別未設定'],late:0,early:0};
+
+    if(date>taipeiToday()) return {status:['尚未到期'],late:0,early:0};
+
+    if(date===taipeiToday()&&(!input||!output))return {status:['本日尚未完成打卡'],late:0,early:0};
+
+    const a=minuteOf(shiftInfo.start),b=minuteOf(shiftInfo.end),i=minuteOf(input),o=minuteOf(output);
+
+    if(a===null||b===null||b<=a) return {status:['跨日／班別待人工核對'],late:0,early:0};
+
+    if(i===null||o===null||o<i) return {status:[i===null?'缺卡(上)':o===null?'缺卡(下)':'打卡順序異常',...(i===null&&o===null?['缺卡(下)']:[])],late:0,early:0};
+
+    const late=Math.max(0,Math.min(b-a,i-a)),early=Math.max(0,Math.min(b-a,b-o));
+
+    const status=[]; if(late>15)status.push('遲到'); if(early>0)status.push('早退');
+
+    if(o>b||i<a)status.push('班外打卡待核對');
+
+    return {status:status.length?status:['正常'],late:late>15?late:0,early};
+
+};
 
 const calculateShiftHours = (shiftCode, shiftTypes = DEFAULT_SHIFT_TYPES) => {
 
@@ -716,7 +790,7 @@ const DEFAULT_SHIFT_TYPES = [
 
     { id: '0901', label: '0901', start: '09:00', end: '21:00', hours: 8, display: '09:00~13:00 / 17:00~21:00' },
 
-    { id: '09O', label: '09O', start: '09:00', end: '21:00', hours: 12, display: '09:00~21:00（舊制保留）' }
+    { id: '09O', label: '09O', start: '09:00', end: '21:00', hours: 12, display: '09:00~21:00' }
 
 ];
 
@@ -835,7 +909,6 @@ const TAIWAN_PUBLIC_HOLIDAYS = [
     { date: '2026-10-26', name: '臺灣光復暨金門古寧頭大捷紀念日補假', type: 'makeup' },
 
     { date: '2026-12-25', name: '行憲紀念日', type: 'national' },
-
 
     // ===== 2027 / 民國116年 =====
 
@@ -1309,7 +1382,7 @@ const GasReceiptModal = ({ isOpen, onClose, user, monthStr, db, appId, currentRe
 
 const ServiceSupplementModal = ({ isOpen, onClose, users, currentUserInfo, db, appId }) => {
 
-    const activeUsers = (Array.isArray(users) ? users : []).filter(u => !u?.isResigned && isContractSchemeA(u));
+    const activeUsers = (Array.isArray(users) ? users : []).filter(u => !hasExited(u) && isContractSchemeA(u));
 
     const [employeeUid, setEmployeeUid] = useState('');
 
@@ -1549,7 +1622,7 @@ const ServiceSupplementModal = ({ isOpen, onClose, users, currentUserInfo, db, a
 
 const ServiceRecordModal = ({ isOpen, onClose, users, currentUserInfo, db, appId }) => {
 
-    const activeUsers = (Array.isArray(users) ? users : []).filter(u => !u?.isResigned);
+    const activeUsers = (Array.isArray(users) ? users : []).filter(u => !hasExited(u));
 
     const [form, setForm] = useState({ uid: '', eventDate: new Date().toISOString().split('T')[0], stage: 'formal', complaint: '', employeeStatement: '', result: 'uncertain', serviceAttitudeRelated: true, sameNature: false, attributable: false, finalConfirmed: false, improvement: '', observationStart: '', observationEnd: '', evidence: [] });
 
@@ -1600,6 +1673,42 @@ const ServiceRecordModal = ({ isOpen, onClose, users, currentUserInfo, db, appId
 };
 
  
+
+const C_CONTRACT_TITLE = 'C-1｜員工勞動契約暨服務品質、保密與工作守則';
+
+const buildCContract = (u,location) => {
+
+    const today=taipeiToday(), pay=salaryForMonth(u,today.slice(0,7));
+
+    return [
+
+        `立契約書人：甲方 TEA TOP 台中東山店；乙方 ${u.name||''}。新契約自雙方同意之日起適用，不溯及已取得權益。`,
+
+        `第一條｜契約及工作場所\n到職日：${hireDateOf(u)}；契約起日：${u.contractStart||today}；契約終期：${u.isIndefinite||!u.contractEnd?'不定期':u.contractEnd}。工作地點：${location}，職務為門市相關工作。`,
+
+        '第二條｜排班、出勤與休息\n依排班及依法實施之工時制度出勤，員工應如實打卡。實際工時、休息、例假、休息日、延長工時及加班費依法辦理；不以無客人之時間當然視為休息。換班及自畫休假原則提前三日提出，每月自畫假三日、六日及國定假日最多二日；此為排班協調機制，不限制法定請假及特休之權利。',
+
+        `第三條｜薪資及結算\n基本底薪：${amountOf(pay.baseSalary)}元；全勤獎金：${amountOf(pay.attendanceBonus)}元；固定其他津貼：${amountOf(pay.fixedAllowance)}元。\n${PAY_COMPONENTS.map(([k,label])=>label+'：'+amountOf(pay[k])+'元').join('；')}。固定正常月薪合計 ${salaryCore(pay)} 元（含約定全勤獎金，未含依實際發生核發之績效、加班、核銷等變動項目）。次月5日支付，提供完整薪資明細；加班費依實際出勤及法令另核算，不因預設0元免除。`,
+
+        '第四條｜全勤及福利\n每年1月至12月統計全勤。新進員工自到職次月開始適用全勤獎金制度；每月依事先約定且合法之資格核發。一般事假或經查證無正當理由之曠職得影響該月全勤，不追討前期已領，不以單次事件取消往後各月資格。病假、生理假、特休、天然災害依法不作全勤扣減。離職後不再核發未發生月份之獎金，已取得工資權益仍依法結清。工作期間員工免費飲品不限量；生日禮金500元、三節禮金全年合計1500元；油資每月最高500元，憑甲方統編發票實報實銷，未用額度不遞延。旺季特別獎金、年終獎金不列為本新契約固定福利，既得權益不追溯變更。',
+
+        '第五條｜請假及補休\n特休依到職週年制，年度終結或契約終止未休時依法折發工資；經雙方協商可遞延至次一年度。生理假每月一日、每年三日內不併病假，其餘併入病假，依規定給半薪。病假及事假依法辦理；得依本人選擇使用請假日前已取得之補休，不得回溯使用後來加班產生的時數。國定假日依法休假，調移須個別協商；未調移之假日出勤依法加給工資。加班補休須由勞工選擇並經雇主同意，屆期或離職未休依原加班工資標準結算。',
+
+        '第六條｜天然災害\n符合天然災害停止出勤條件之未出勤時數，依約未出勤不支薪（法律或較優約定另有規定從其規定），不得視為曠職、強制以其他假別或補班抵充，亦不得扣全勤。經同意出勤者正常給薪，依法加給並依公司約定提供等量額外補休、必要交通協助及核銷。',
+
+        '第七條｜服務品質、查證及改善\n乙方應合理、禮貌且符合門市服務規範。顧客反映不直接等同客訴成立，應查明具體事實、員工可歸責性並給予陳述機會，排除員工不可控制因素。已具備之改善紀錄可供後續評估，不需重複相同改善程序，但不得省略事實查證。',
+
+        '第八條｜勞動條件及薪資調整\n再次發生經查證成立且可歸責之同性質服務事件，甲方得提出個別薪資調整協商。調整金額不預設，須就內容及生效日由雙方自由確認；未合意前不得單方降薪，不得回溯扣款、罰款或低於法定最低工資。異議不得作為不利益處分理由。',
+
+        '第九條｜法定保障、保密及交接\n依法辦理勞健保、職災保險及勞退提繳，遵守食品衛生及職安規範。禁止代打卡及侵占財物，依法處理責任，不預扣工資。員工應保守依法應保密之營業資訊。離職依法律規定辦理預告及交接，店方依法結清薪資、未休特休與補休。',
+
+        '第十條｜自由意思與留存\n本契約由雙方充分閱讀、自由確認後生效，既有契約、補充協議與已取得權益不會因系統改版自行失效。員工得取得簽署副本；未約定事項及低於法令之條款以法令及較優約定為準。'
+
+    ].join('\n\n');
+
+};
+
+const isCContract = s => s?.formType==='contract' && s?.customData?.contractVersion==='C-1';
 
 const SignModal = ({ formType, onClose, currentUserInfo, db, appId, setView, storeConfig }) => {
 
@@ -1693,13 +1802,17 @@ const SignModal = ({ formType, onClose, currentUserInfo, db, appId, setView, sto
 
         } else if (formType === 'contract') {
 
-            formName = contractScheme === 'B' ? 'B版｜員工勞動契約暨服務品質、保密與工作守則同意書' : 'A版｜員工勞動契約暨保密與工作守則同意書'; 
+            formName=C_CONTRACT_TITLE;
 
-            customData = { contractScheme, contractVersion: contractScheme === 'B' ? 'B-1' : 'A-legacy', contractStart, contractEnd: isIndefinite ? '不定期契約' : contractEnd, workLocation: resolvedWorkLocation, salaryAmount: Number(baseSalary || salaryAmount || 0) + Number(attendanceBonus || 0) + Number(fixedAllowance || 0), baseSalary: Number(baseSalary || salaryAmount || 0), attendanceBonus: Number(attendanceBonus || 0), fixedAllowance: Number(fixedAllowance || 0), serviceTermsIncluded: contractScheme === 'B', serviceTermsEffectiveDate: contractScheme === 'B' ? contractStart : '' };
+            const pay=salaryForMonth(currentUserInfo,taipeiToday().slice(0,7));
+
+            customData={contractScheme:'C',contractVersion:'C-1',contractStart:contractStart||taipeiToday(),contractEnd:isIndefinite||!contractEnd?'不定期契約':contractEnd,workLocation:resolvedWorkLocation,salaryAmount:salaryCore(pay),salaryStructure:Object.fromEntries(['baseSalary','attendanceBonus','fixedAllowance',...PAY_COMPONENTS.map(([k])=>k)].map(k=>[k,amountOf(pay[k])])),contractText:buildCContract(currentUserInfo,resolvedWorkLocation),serviceTermsIncluded:true,serviceTermsEffectiveDate:taipeiToday()};
 
         }
 
         
+
+        if(formType==='contract'){const existing=await getDocs(query(collection(db,'artifacts',appId,'public','data','signatures'),where('uid','==',currentUserInfo.uid)));if(existing.docs.some(d=>isCContract(d.data())))return alert('您已簽署 C-1，請回到紀錄檢視。');}
 
         const signatureImage = canvasRef.current.toDataURL('image/png');
 
@@ -1723,7 +1836,7 @@ const SignModal = ({ formType, onClose, currentUserInfo, db, appId, setView, sto
 
             <div className="bg-white rounded-xl shadow-2xl w-full max-w-2xl overflow-hidden flex flex-col max-h-[95vh]">
 
-                <div className="bg-gray-800 p-4 text-white flex justify-between items-center"><h3 className="font-bold">{formType === 'holiday' ? '填寫：國定假日調移同意書' : `填寫：${contractScheme}版員工勞動契約`}</h3><button onClick={onClose}><X size={20}/></button></div>
+                <div className="bg-gray-800 p-4 text-white flex justify-between items-center"><h3 className="font-bold">{formType === 'holiday' ? '填寫：國定假日調移同意書' : `填寫：C-1 員工勞動契約`}</h3><button onClick={onClose}><X size={20}/></button></div>
 
                 <div className="p-6 overflow-y-auto flex-1 space-y-4">
 
@@ -1765,105 +1878,7 @@ const SignModal = ({ formType, onClose, currentUserInfo, db, appId, setView, sto
 
                         ) : (
 
-                            <>
-
-                                <h4 className="font-bold text-center text-xl mb-4 text-gray-900">{contractScheme === 'B' ? 'B版｜員工勞動契約暨服務品質、保密與工作守則同意書' : 'A版｜員工勞動契約暨保密與工作守則同意書'}</h4>
-
-                                <p className="mb-4">立契約書人 <strong>{currentUserInfo.name}</strong> (以下簡稱乙方)，受雇於本公司 (以下簡稱甲方)，雙方同意訂定本勞動契約，共同遵守約定條款如下：</p>
-
-                                <p className="font-bold text-gray-900 mt-4 bg-indigo-50 px-2 py-1 rounded inline-block">第一條：契約起訖與工作場所</p>
-
-                                <ol className="list-decimal pl-8 space-y-1 mt-2">
-
-                                    <li>契約期間：自 <span className="text-indigo-600 font-bold">{contractStart}</span> 起至 <span className="text-indigo-600 font-bold">{isIndefinite ? '不定期契約' : contractEnd}</span> 止。</li>
-
-                                    <li>工作地點：乙方應於甲方指定地點（<span className="text-indigo-600 font-bold">{resolvedWorkLocation}</span>）提供勞務，負責相關門市工作。</li>
-
-                                </ol>
-
-                                <p className="font-bold text-gray-900 mt-4 bg-indigo-50 px-2 py-1 rounded inline-block">第二條：出勤、請假與排班制度</p>
-
-                                <ol className="list-decimal pl-8 space-y-1 mt-2">
-
-                                    <li>採排班制與變形工時，確實透過 APP 打卡。</li>
-
-                                    <li>換假與換班需於 <strong>3 天前</strong> 經雙方確認並送交店長審核核准。未經核准擅自不到班者，依曠職論處。</li>
-
-                                    <li><strong>特休</strong>：依勞動基準法第 38 條規定，由系統按到職日自動計算發放。</li>
-
-                                    <li><strong>自畫假/排休</strong>：每月自畫休假上限 3 天，且逢星期六、日之假日最多僅能畫休 2 天。</li>
-
-                                    <li><strong>生理假/病假/事假</strong>：依法與公司內部規定辦理；生理假每月最多 1 日，全年前 3 日不併入病假、第 4 日起併入病假計算；全年事假上限 14 日、病假依現行規定辦理。</li>
-
-                                </ol>
-
-                                <p className="font-bold text-gray-900 mt-4 bg-indigo-50 px-2 py-1 rounded inline-block">第三條：寒暑假旺季特別約定</p>
-
-                                <ol className="list-decimal pl-8 space-y-1 mt-2">
-
-                                    <li>因應門市寒暑假之營運高峰，乙方同意配合延長工時，正常與延長工時合計單日最長不超過 12 小時。</li>
-
-                                    <li>針對旺季配合排班衍生之額外工時，甲方得視營運績效另行核發特別獎金。</li>
-
-                                </ol>
-
-                                <p className="font-bold text-gray-900 mt-4 bg-indigo-50 px-2 py-1 rounded inline-block">第四條：薪資、油資與補休結算</p>
-
-                                <ol className="list-decimal pl-8 space-y-1 mt-2">
-
-                                    <li><strong>本薪發放</strong>：甲方每月給付乙方本薪新台幣 <span className="text-indigo-600 font-bold">{salaryAmount}</span> 元整。統一於 <strong>次月 5 日</strong> 轉帳發放。</li>
-
-                                    <li><strong>油資補貼約定</strong>：每月最高補貼 500 元。採實報實銷，須提交甲方統編發票核銷。未達 500 元以實際發票核發，未核銷額度不得遞延。</li>
-
-                                    <li><strong>國定假日出勤</strong>：乙方同意若於國定假日出勤，當日出勤工時全數轉換為「補休時數」，不另計發加倍工資。</li>
-
-                                    <li><strong>年度結算</strong>：至當年 12/31 止，未休畢之補休時數依法折發工資。</li>
-
-                                </ol>
-
-                                <p className="font-bold text-gray-900 mt-4 bg-indigo-50 px-2 py-1 rounded inline-block">第五條：離職與交接</p>
-
-                                <p className="pl-4 mt-2">乙方自請離職須依勞基法提前預告，並確實辦理交接。未依規定致甲方受損害者須負賠償責任。</p>
-
-                                <p className="font-bold text-gray-900 mt-4 bg-indigo-50 px-2 py-1 rounded inline-block">第六條：法定保障與福利</p>
-
-                                <p className="pl-4 mt-2">甲方依法提撥 6% 勞退、提供勞保。乙方須嚴格遵守餐飲業食品良好衛生規範（GHP）。</p>
-
-                                <p className="font-bold text-gray-900 mt-4 bg-indigo-50 px-2 py-1 rounded inline-block">第七條：懲處與賠償制度</p>
-
-                                <p className="pl-4 mt-2">嚴禁代打卡、偷料。若因乙方重大過失造成損失，應負損害賠償責任（依法甲方不得預扣薪資）。</p>
-
-                                <p className="font-bold text-gray-900 mt-4 bg-indigo-50 px-2 py-1 rounded inline-block">第八條：機密保密</p>
-
-                                <p className="pl-4 mt-2">乙方對職務上知悉之營業機密負絕對保密義務，離職後亦同。如有違反願負一切法律責任。</p>
-
-                                <p className="font-bold text-gray-900 mt-4 bg-amber-50 px-2 py-1 rounded inline-block">請假規則附錄</p>
-
-                                <p className="pl-4 mt-2">本附錄為本同意書之一部分，員工於系統內簽署本同意書時，視為已一併閱讀並同意以下請假規則。</p>
-
-                                <p className="pl-4 mt-1">1. 生理假：每月最多 1 日；全年前 3 日不併入病假，第 4 日起併入病假計算。</p>
-
-                                <p className="pl-4 mt-1">2. 特休：屬獨立假別，由系統依到職年資依法計算，不列入補休扣抵。</p>
-
-                                <p className="pl-4 mt-1">3. 病假 / 事假：申請時可選擇使用補休時數扣抵，但僅限請假發生日以前已取得且尚未使用之補休；請假日後才產生之加班／補休不得回溯抵扣。主管核准時由系統依時序及可用餘額檢核。</p>
-
-                                {contractScheme === 'B' && <>
-
-                                    <p className="font-bold text-gray-900 mt-4 bg-amber-50 px-2 py-1 rounded inline-block">第九條：服務品質、客訴查證及既有改善機制</p>
-
-                                    <p className="pl-4 mt-2">乙方執行門市服務工作時，應以合理、禮貌及符合門市服務規範之方式應對顧客。客戶提出抱怨或反映本身不直接視為客訴成立；甲方應就具體事件進行合理查證，並給予乙方陳述及說明機會。經確認事件與乙方服務態度有關且可歸責於乙方者，始列為成立之服務態度事件。</p>
-
-                                    <p className="font-bold text-gray-900 mt-4 bg-amber-50 px-2 py-1 rounded inline-block">第十條：未來勞動條件及薪資調整程序</p>
-
-                                    <p className="pl-4 mt-2">本契約生效後，如乙方發生同性質、可歸責且經查證成立之服務態度事件，甲方得啟動勞動條件及薪資調整協商程序。乙方目前正常符合全勤條件時之每月薪資，以本契約記載之固定薪資、全勤獎金及固定津貼合計為準；其中全勤獎金已包含於每月薪資總額內，並非另行重複加發。任何後續固定薪資調整均須就具體事件、查證結果及調整內容由雙方再次確認，未完成雙方確認前不得建立新薪資歷程或變更薪資。</p>
-
-                                    <p className="font-bold text-gray-900 mt-4 bg-amber-50 px-2 py-1 rounded inline-block">第十一條：生效時間、不追溯及異議</p>
-
-                                    <p className="pl-4 mt-2">經雙方再次確認之薪資調整，自下一個完整薪資月份起生效，不得以罰款、每次客訴扣款或其他方式回溯扣除既有工資。乙方對客訴成立認定有異議時，得提出書面或系統內說明；提出異議本身不得作為不利益處分之理由。</p>
-
-                                </>}
-
-                            </>
+                            <div><h4 className="font-bold text-center text-xl mb-4">{C_CONTRACT_TITLE}</h4><div className="whitespace-pre-wrap">{buildCContract(currentUserInfo,resolvedWorkLocation)}</div></div>
 
                         )}
 
@@ -1949,7 +1964,9 @@ const ViewSignatureModal = ({ sigData, onClose }) => {
 
                     <div className="text-sm leading-loose space-y-4">
 
-                        {sigData.formType === 'serviceSupplement' ? (
+                        {(!isCContract(sigData) && ["contract","serviceSupplement"].includes(sigData.formType)) && <p className="text-amber-800 bg-amber-50 p-2">舊版歷史紀錄：舊系統未保存完整簽署本文時，以下僅供歷史資料參考；應以原簽署文件為準。</p>}
+
+                        {sigData.customData?.contractText ? <div className="whitespace-pre-wrap">{sigData.customData.contractText}</div> : sigData.formType === 'serviceSupplement' ? (
 
                             <>
 
@@ -1967,7 +1984,7 @@ const ViewSignatureModal = ({ sigData, onClose }) => {
 
                             </>
 
-                        ) : sigData.formType === 'holiday' ? (
+                        ) : sigData.formType === 'resignation' ? <div className="space-y-2"><p>最後工作日：{sigData.customData?.lastWorkDate}</p><p>本人自由意願提出離職。{sigData.customData?.reason}</p><p>交接：{sigData.customData?.handover}</p>{sigData.customData?.signatureDataUrl && <img className="max-w-full" src={sigData.customData.signatureDataUrl} alt="本人親簽"/>}</div> : sigData.formType === 'holiday' ? (
 
                             <>
 
@@ -2347,11 +2364,11 @@ const FormsView = ({ users, currentUserInfo, db, appId, isPrivileged, signatures
 
         const targetScheme = resolveContractScheme(targetUser);
 
-        const agreement = signatures.filter(s => s.uid === record.uid && (targetScheme === 'B' ? (s.formType === 'contract' && s.customData?.contractScheme === 'B' && s.customData?.serviceTermsIncluded) : (s.formType === 'serviceSupplement' && s.customData?.status === 'signed_effective'))).sort((a,b)=>Number(b.agreedAt||0)-Number(a.agreedAt||0))[0];
+        const agreement = signatures.filter(s => s.uid === record.uid && (isCContract(s) || (targetScheme === 'B' ? (s.formType === 'contract' && s.customData?.contractScheme === 'B' && s.customData?.serviceTermsIncluded) : (s.formType === 'serviceSupplement' && s.customData?.status === 'signed_effective')))).sort((a,b)=>Number(b.agreedAt||0)-Number(a.agreedAt||0))[0];
 
         if (!agreement) return alert(targetScheme === 'B' ? '⚠️ 此員工尚未簽署含服務品質條款的 B 版勞動契約，不得啟動薪資調整協商。' : '⚠️ 此員工沒有已簽署並生效的 A 版補充協議，不得啟動薪資調整協商。');
 
-        const agreementEffectiveDate = targetScheme === 'B' ? (agreement.customData?.serviceTermsEffectiveDate || agreement.customData?.contractStart || '9999-12-31') : (agreement.customData?.effectiveDate || '9999-12-31');
+        const agreementEffectiveDate = isCContract(agreement) ? agreement.customData.serviceTermsEffectiveDate : targetScheme === 'B' ? (agreement.customData?.serviceTermsEffectiveDate || agreement.customData?.contractStart || '9999-12-31') : (agreement.customData?.effectiveDate || '9999-12-31');
 
         if (record.eventDate < agreementEffectiveDate) return alert('🔒 本事件發生於適用契約條款生效前，只能作為歷史改善紀錄。');
 
@@ -2361,9 +2378,19 @@ const FormsView = ({ users, currentUserInfo, db, appId, isPrivileged, signatures
 
         if (record.salaryAdjustmentPendingId) return alert('此事件已有待員工確認的薪資調整協商，請等待員工確認。');
 
-        if (!window.confirm('確認啟動薪資調整協商？\n\n此動作不會立即改薪資。員工仍須再次確認「固定薪資 34,500 → 29,500；3,000 全勤獎金制度不變」，完成雙方確認後才會建立 Salary History，並自下一個完整薪資月份生效。')) return;
+        const pay=salaryForMonth(targetUser,taipeiToday().slice(0,7));
 
-        const adjustmentRef = await addDoc(collection(db,'artifacts',appId,'public','data','salaryAdjustments'), { uid:record.uid, employeeName:record.employeeName, serviceRecordId:record.id, agreementId:agreement.id, status:'pending_employee_confirmation', employerConfirmedAt:Date.now(), employerConfirmedByUid:currentUserInfo?.uid||'', employerConfirmedByName:currentUserInfo?.name||'管理員', oldBaseSalary:34500, newBaseSalary:29500, attendanceBonus:3000, oldNormalMonthlySalary:37500, newNormalMonthlySalary:32500, noRetroactiveDeduction:true });
+        const oldBaseSalary=amountOf(pay.baseSalary), attendanceBonus=amountOf(pay.attendanceBonus);
+
+        const value=window.prompt('請輸入協商後基本底薪（不含其餘津貼及全勤；不得低於法令）',String(oldBaseSalary));
+
+        if(value===null || !value.trim() || !Number.isFinite(Number(value)) || Number(value)<=0)return;
+
+        const newBaseSalary=Number(value);
+
+        if(!window.confirm(`啟動協商：基本底薪 ${oldBaseSalary} → ${newBaseSalary} 元；其他約定薪資項目維持。員工再次確認前不變更薪資。`))return;
+
+        const adjustmentRef=await addDoc(collection(db,'artifacts',appId,'public','data','salaryAdjustments'),{uid:record.uid,employeeName:record.employeeName,serviceRecordId:record.id,agreementId:agreement.id,status:'pending_employee_confirmation',employerConfirmedAt:Date.now(),employerConfirmedByUid:currentUserInfo.uid,oldBaseSalary,newBaseSalary,attendanceBonus,oldNormalMonthlySalary:salaryCore(pay),newNormalMonthlySalary:salaryCore({...pay,baseSalary:newBaseSalary}),noRetroactiveDeduction:true});
 
         await updateDoc(doc(db,'artifacts',appId,'public','data','serviceRecords',record.id), { salaryAdjustmentPendingId:adjustmentRef.id, salaryAdjustmentAgreementId:agreement.id, salaryAdjustmentStatus:'pending_employee_confirmation', employerSalaryConfirmedAt:Date.now() });
 
@@ -2379,33 +2406,43 @@ const FormsView = ({ users, currentUserInfo, db, appId, isPrivileged, signatures
 
         if (!record.salaryAdjustmentPendingId || record.salaryAdjustmentStatus !== 'pending_employee_confirmation') return alert('目前沒有待您確認的薪資調整協商。');
 
-        if (!window.confirm('請確認薪資調整內容：\n\n目前正常符合全勤條件月薪 37,500 元（固定薪資 34,500＋全勤獎金 3,000）。\n調整後正常符合全勤條件月薪 32,500 元（固定薪資 29,500＋全勤獎金 3,000）。\n3,000 元全勤獎金均已包含於上述月薪，不另外加發。\n\n完成確認後，將自下一個完整薪資月份生效，且不追溯扣除既有工資。\n\n是否確認同意？')) return;
+        const adjustmentRef=doc(db,'artifacts',appId,'public','data','salaryAdjustments',record.salaryAdjustmentPendingId);
 
-        const effectiveFrom = getNextMonthStart(new Date().toISOString().split('T')[0]);
+        const proposal=(await getDoc(adjustmentRef)).data();
 
-        const adjustmentRef = doc(db,'artifacts',appId,'public','data','salaryAdjustments',record.salaryAdjustmentPendingId);
+        if(!proposal||proposal.uid!==currentUserInfo.uid||proposal.status!=='pending_employee_confirmation')return alert('找不到有效協商。');
 
-        await updateDoc(adjustmentRef, { status:'signed_effective', employeeConfirmedAt:Date.now(), employeeConfirmedByUid:currentUserInfo.uid, employeeConfirmedByName:currentUserInfo.name||'', effectiveFrom, confirmedAt:Date.now() });
+        if(!window.confirm(`請確認：底薪 ${proposal.oldBaseSalary} → ${proposal.newBaseSalary} 元，全勤及其他約定收入維持，下一完整薪資月份起生效；不得追溯扣款。是否同意？`))return;
 
-        const historyItem = { id: record.salaryAdjustmentPendingId, effectiveFrom, baseSalary:29500, attendanceBonus:3000, fixedAllowance:0, normalMonthlySalary:32500, reason:'服務態度補充協議薪資調整（雙方再次確認）', agreementId:record.salaryAdjustmentAgreementId||'', serviceRecordId:record.id, createdAt:Date.now() };
+        const effectiveFrom=getNextMonthStart(taipeiToday());
 
-        await updateDoc(doc(db,'artifacts',appId,'public','data','users',record.uid), { salaryHistory:arrayUnion(historyItem), salaryAdjustmentPending:{ effectiveFrom, baseSalary:29500, attendanceBonus:3000, normalMonthlySalary:32500, adjustmentId:record.salaryAdjustmentPendingId } });
+        if(await lockedMonth(db,appId,effectiveFrom.slice(0,7)))return alert('生效月已鎖定，請管理員核對。');
+
+        const pay=salaryForMonth(currentUserInfo,taipeiToday().slice(0,7));
+
+        const historyItem={...Object.fromEntries(['attendanceBonus','fixedAllowance',...PAY_COMPONENTS.map(([k])=>k)].map(k=>[k,amountOf(pay[k])])),id:record.salaryAdjustmentPendingId,effectiveFrom,baseSalary:Number(proposal.newBaseSalary),reason:'雙方個別協商確認',createdAt:Date.now()};
+
+        await updateDoc(doc(db,'artifacts',appId,'public','data','users',record.uid),{salaryHistory:arrayUnion(historyItem)});
+
+        await updateDoc(adjustmentRef,{status:'signed_effective',employeeConfirmedAt:Date.now(),employeeConfirmedByUid:currentUserInfo.uid,effectiveFrom});
 
         await updateDoc(doc(db,'artifacts',appId,'public','data','serviceRecords',record.id), { finalConfirmed:true, finalConfirmedAt:Date.now(), finalConfirmedByUid:currentUserInfo.uid, salaryAdjustmentId:record.salaryAdjustmentPendingId, salaryAdjustmentStatus:'signed_effective', salaryEffectiveFrom:effectiveFrom });
 
-        await writeAuditLog({db,appId,actor:currentUserInfo,action:'EMPLOYEE_CONFIRM_SERVICE_SALARY_ADJUSTMENT',targetType:'employee',targetId:record.uid,detail:{serviceRecordId:record.id,adjustmentId:record.salaryAdjustmentPendingId,effectiveFrom,oldBaseSalary:34500,newBaseSalary:29500}});
+        await writeAuditLog({db,appId,actor:currentUserInfo,action:'EMPLOYEE_CONFIRM_SERVICE_SALARY_ADJUSTMENT',targetType:'employee',targetId:record.uid,detail:{serviceRecordId:record.id,adjustmentId:record.salaryAdjustmentPendingId,effectiveFrom,oldBaseSalary:proposal.oldBaseSalary,newBaseSalary:proposal.newBaseSalary}});
 
         alert(`✅ 已完成雙方再次確認。新固定薪資自 ${effectiveFrom} 起適用；不追溯扣除既有工資。`);
 
     };
 
-    const hasSignedContract = userSignatures.some(s => s.formType === 'contract' && (isSchemeA ? s.customData?.contractScheme !== 'B' : s.customData?.contractScheme === 'B'));
+    const hasSignedContract = userSignatures.some(isCContract);
 
     const handleSignContract = () => {
 
         const resolvedWorkLocation = currentUserInfo.workLocation || storeConfig?.name || storeConfig?.address || '台中東山店';
 
-        const isContractReady = currentUserInfo.salaryAmount && currentUserInfo.contractStart && (currentUserInfo.isIndefinite || currentUserInfo.contractEnd);
+        const isContractReady = (currentUserInfo.baseSalary||currentUserInfo.salaryAmount) && currentUserInfo.contractStart;
+
+        if(hasSignedContract){setViewData(userSignatures.filter(isCContract).sort((a,b)=>b.agreedAt-a.agreedAt)[0]);return;}
 
         if (!isContractReady) {
 
@@ -2437,7 +2474,7 @@ const FormsView = ({ users, currentUserInfo, db, appId, isPrivileged, signatures
 
                 <button onClick={()=>setActiveTab('fill')} className={`px-4 py-2 font-bold rounded-t-lg transition-colors ${activeTab==='fill'?'text-indigo-600 border-b-2 border-indigo-600 bg-white':'text-gray-500 hover:bg-gray-50'}`}>📝 填寫表單</button>
 
-                {isPrivileged && <button onClick={()=>setActiveTab('records')} className={`px-4 py-2 font-bold rounded-t-lg transition-colors ${activeTab==='records'?'text-indigo-600 border-b-2 border-indigo-600 bg-white':'text-gray-500 hover:bg-gray-50'}`}>🗂️ 簽署紀錄後台</button>}
+                {isSuperAdmin && <button onClick={()=>setActiveTab('records')} className={`px-4 py-2 font-bold rounded-t-lg transition-colors ${activeTab==='records'?'text-indigo-600 border-b-2 border-indigo-600 bg-white':'text-gray-500 hover:bg-gray-50'}`}>🗂️ 簽署紀錄後台</button>}
 
             </div>
 
@@ -2447,17 +2484,17 @@ const FormsView = ({ users, currentUserInfo, db, appId, isPrivileged, signatures
 
                     <div className={`bg-white p-5 rounded-xl border shadow-sm transition-all ${isLocked ? 'ring-4 ring-red-500 ring-opacity-50' : 'hover:shadow-md'}`}>
 
-                        <div className="flex items-center gap-2 mb-2 text-indigo-600"><FileText size={20}/><h3 className="font-bold text-lg">{contractScheme}版｜員工勞動契約</h3></div>
+                        <div className="flex items-center gap-2 mb-2 text-indigo-600"><FileText size={20}/><h3 className="font-bold text-lg">C-1｜員工勞動契約</h3></div>
 
-                        <p className="text-sm text-gray-500 mb-4 h-10">{isSchemeA ? `既有員工契約制度（到職日 ${CONTRACT_SCHEME_CUTOFF} 含以前）` : `新進員工整併契約（到職日 ${CONTRACT_SCHEME_CUTOFF} 之後）`}</p>
+                        <p className="text-sm text-gray-500 mb-4">新整合契約；已簽署舊版仍保留原紀錄，既有人員可自行確認新約。</p>
 
                         <button onClick={handleSignContract} className={`w-full font-bold py-2 rounded-lg border transition-colors ${hasSignedContract ? 'bg-gray-100 text-gray-500 border-gray-200' : 'bg-indigo-50 text-indigo-600 border-indigo-200 hover:bg-indigo-100 shadow-sm'}`}>
 
-                            {hasSignedContract ? '重新檢視/簽署' : '立即填寫與簽名'}
+                            {hasSignedContract ? '檢視已簽署契約' : '閱讀新契約並自願簽署'}
 
                         </button>
 
-                        <div className="mt-3 text-xs text-gray-400 font-bold">{hasSignedContract ? '✅ 您已完成簽署' : <span className="text-red-500">⚠️ 尚未簽署 (請盡速完成以解鎖系統)</span>}</div>
+                        <div className="mt-3 text-xs text-gray-400 font-bold">{hasSignedContract ? '✅ 您已完成簽署' : <span className="text-red-500">尚未簽署 C-1</span>}</div>
 
                     </div>
 
@@ -2483,15 +2520,7 @@ const FormsView = ({ users, currentUserInfo, db, appId, isPrivileged, signatures
 
                     </div>}
 
-                    {isPrivileged && <div className="bg-white p-5 rounded-xl border shadow-sm hover:shadow-md">
-
-                        <div className="flex items-center gap-2 mb-2 text-amber-700"><ShieldAlert size={20}/><h3 className="font-bold text-lg">A版｜服務品質／客訴補充協議</h3></div>
-
-                        <p className="text-sm text-gray-500 mb-4 h-10">僅供 A 版既有員工使用；B 版已將相同制度整併於完整勞動契約。</p>
-
-                        <button onClick={()=>setServiceSupplementOpen(true)} className="w-full font-bold py-2 rounded-lg border bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100">建立並雙方簽署</button>
-
-                    </div>}
+                    {userSignatures.length>0 && <div className="bg-white p-5 rounded-xl border shadow-sm"><h3 className="font-bold mb-3">本人已簽署文件</h3>{[...userSignatures].sort((a,b)=>b.agreedAt-a.agreedAt).map(sig=><button key={sig.id} onClick={()=>setViewData(sig)} className="block w-full text-left border rounded p-2 mb-2 text-sm">{sig.formName}｜{new Date(sig.agreedAt).toLocaleDateString('zh-TW')}</button>)}</div>}
 
                     {isPrivileged && <div className="bg-white p-5 rounded-xl border shadow-sm hover:shadow-md">
 
@@ -2507,7 +2536,7 @@ const FormsView = ({ users, currentUserInfo, db, appId, isPrivileged, signatures
 
             )}
 
-            {activeTab === 'records' && isPrivileged && (
+            {activeTab === 'records' && isSuperAdmin && (
 
                 <div className="bg-white rounded-xl border overflow-hidden shadow-sm">
 
@@ -2521,7 +2550,7 @@ const FormsView = ({ users, currentUserInfo, db, appId, isPrivileged, signatures
 
                             <tbody>
 
-                                {signatures.sort((a,b)=>b.agreedAt-a.agreedAt).map(sig => (
+                                {[...signatures].sort((a,b)=>b.agreedAt-a.agreedAt).map(sig => (
 
                                     <tr key={sig.id} className="border-b hover:bg-gray-50">
 
@@ -2544,20 +2573,6 @@ const FormsView = ({ users, currentUserInfo, db, appId, isPrivileged, signatures
                                         <td className="p-3 flex items-center gap-2">
 
                                             <button onClick={()=>setViewData(sig)} className="text-gray-600 hover:text-indigo-600 bg-white border px-2 py-1.5 rounded shadow-sm text-xs font-bold flex items-center gap-1"><Eye size={14}/> 檢視</button>
-
-                                            {isSuperAdmin && (
-
-                                                <button onClick={async () => {
-
-                                                    if(window.confirm("⚠️ 確定要刪除這筆簽署紀錄嗎？刪除後無法復原！")) {
-
-                                                        await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'signatures', sig.id));
-
-                                                    }
-
-                                                }} className="text-gray-400 hover:text-red-500 bg-white border px-2 py-1.5 rounded shadow-sm text-xs font-bold flex items-center gap-1"><Trash2 size={14}/> 刪除</button>
-
-                                            )}
 
                                         </td>
 
@@ -2589,7 +2604,7 @@ const FormsView = ({ users, currentUserInfo, db, appId, isPrivileged, signatures
 
                         <option value="">選擇員工</option>
 
-                        {(Array.isArray(users)?users:[]).filter(u=>!u.isResigned).map(u=><option key={u.uid} value={u.uid}>{u.name}</option>)}
+                        {(Array.isArray(users)?users:[]).filter(u=>!hasExited(u)).map(u=><option key={u.uid} value={u.uid}>{u.name}</option>)}
 
                     </select>
 
@@ -2679,7 +2694,7 @@ const FormsView = ({ users, currentUserInfo, db, appId, isPrivileged, signatures
 
                         {signModal && <SignModal formType={signModal} onClose={()=>setSignModal(null)} currentUserInfo={currentUserInfo} db={db} appId={appId} setView={setView} storeConfig={storeConfig} />}
 
-            {viewData && <ViewSignatureModal sigData={viewData} onClose={()=>setViewData(null)} />}
+            {viewData && (isSuperAdmin || viewData.uid===currentUserInfo.uid) && <ViewSignatureModal sigData={viewData} onClose={()=>setViewData(null)} />}
 
             <ServiceSupplementModal isOpen={serviceSupplementOpen} onClose={()=>setServiceSupplementOpen(false)} users={users} currentUserInfo={currentUserInfo} db={db} appId={appId} />
 
@@ -3463,7 +3478,9 @@ const AttendanceView = ({ users = [], currentDate, db, appId, shifts = {}, shift
 
     const [loading, setLoading] = useState(false);
 
-    const activeUsers = useMemo(() => (users || []).filter(user => !user?.isResigned && !user?.isViewer), [users]);
+    const canReview = isSuperAdmin || currentUserInfo?.role==='boss' || currentUserInfo?.role==='supervisor' || currentUserInfo?.isManager===true;
+
+    const activeUsers = useMemo(() => (users || []).filter(user => !user?.isViewer), [users]);
 
     const [selectedUid, setSelectedUid] = useState(currentUserInfo?.uid || '');
 
@@ -3473,9 +3490,9 @@ const AttendanceView = ({ users = [], currentDate, db, appId, shifts = {}, shift
 
     useEffect(() => {
 
-        if (!isSuperAdmin && currentUserInfo?.uid) setSelectedUid(currentUserInfo.uid);
+        if (!canReview && currentUserInfo?.uid) setSelectedUid(currentUserInfo.uid);
 
-    }, [isSuperAdmin, currentUserInfo?.uid]);
+    }, [canReview, currentUserInfo?.uid]);
 
  
 
@@ -3529,33 +3546,33 @@ const AttendanceView = ({ users = [], currentDate, db, appId, shifts = {}, shift
 
             });
 
-            const processed = Object.values(grouped).map(item => {
+            Object.entries(shifts||{}).forEach(([date,day])=>{
 
-                const assignment = shifts?.[item.date]?.assignments?.find(assign => assign.uid === item.uid);
+                if(!date.startsWith(targetMonth)||day?.isClosed)return;
 
-                const shiftInfo = (shiftTypes || []).find(shift => shift.id === assignment?.shiftCode);
+                (day.assignments||[]).forEach(a=>{
 
-                const status = [];
+                    const key=date+'_'+a.uid;
 
-                if (assignment?.type === 'LEAVE') status.push('請假');
+                    if(!grouped[key])grouped[key]={date,uid:a.uid,in:null,out:null};
 
-                else if (shiftInfo) {
+                });
 
-                    if (!item.in) status.push('缺卡(上)');
+            });
 
-                    if (!item.out) status.push('缺卡(下)');
+            const processed=Object.values(grouped).map(item=>{
 
-                    if (item.in && item.in > shiftInfo.start) status.push('遲到');
+                const assignment=shifts?.[item.date]?.assignments?.find(a=>a.uid===item.uid);
 
-                    if (item.out && item.out < shiftInfo.end) status.push('早退');
+                const shiftInfo=shiftTypes.find(x=>x.id===assignment?.shiftCode);
 
-                    if (status.length === 0) status.push('正常');
+                const comparison=punchComparison(assignment,shiftInfo,item.in,item.out,item.date);
 
-                } else status.push('未排班');
+                if(assignment?.attendanceReviewed && assignment.attendanceReviewed.in===item.in && assignment.attendanceReviewed.out===item.out && assignment.type==='WORK')comparison.status=['已核對／不扣薪'];
 
-                return { ...item, assignment, shiftInfo, status };
+                return {...item,assignment,shiftInfo,...comparison};
 
-            }).sort((a,b) => b.date.localeCompare(a.date));
+            }).sort((a,b)=>b.date.localeCompare(a.date));
 
             setAttendanceList(processed);
 
@@ -3568,6 +3585,52 @@ const AttendanceView = ({ users = [], currentDate, db, appId, shifts = {}, shift
     }, [targetMonth, db, appId, shifts, shiftTypes]);
 
  
+
+    const reviewPunch = async (record, asDeduction) => {
+
+        if(!canReview || record.date>=taipeiToday() || payrollLockInfo.status==='locked')return;
+
+        if(!record.assignment || record.assignment.type!=='WORK')return alert('既有假單或出勤異常不重複扣薪。');
+
+        if(await lockedMonth(db,appId,targetMonth))return alert('本月薪資已鎖定。');
+
+        const reason=window.prompt('核對原因／員工說明：','');
+
+        if(!reason?.trim())return;
+
+        const ref=doc(db,'artifacts',appId,'public','data','shifts',record.date);
+
+        const day=(await getDoc(ref)).data();
+
+        const a=(day?.assignments||[]).find(a=>a.uid===record.uid);
+
+        if(!a||a.type!=='WORK'||a.shiftCode!==record.assignment.shiftCode)return alert('班表已變更，請重新核對。');
+
+        const review={in:record.in||null,out:record.out||null,reason:reason.trim(),byUid:currentUserInfo.uid,at:Date.now()};
+
+        let next={...a,attendanceReviewed:review};
+
+        if(asDeduction){
+
+            if(!record.in||!record.out||(!record.late&&!record.early))return alert('缺卡、未排班或不確定出勤不可直接扣薪。');
+
+            const scheduledHours=calculateShiftHours(a.shiftCode,shiftTypes);
+
+            const minutes=Math.min(scheduledHours*60,record.late+record.early);
+
+            const hours=(record.late?Math.ceil(record.late/15)/4:0)+(record.early?Math.ceil(record.early/15)/4:0);
+
+            if(!confirm(`確認實際未出勤 ${minutes} 分鐘？只依實際時數扣薪，考勤級距另列；已核對非依法請假。`))return;
+
+            next={...next,type:'ABSENCE',absenceKind:record.late&&record.early?'other':record.late?'late':'early_leave',absenceHours:hours,actualAbsentMinutes:minutes,scheduledHours,actualStart:record.in,actualEnd:record.out,actualWorkHours:Math.max(0,scheduledHours-minutes/60),reason:reason.trim(),recordedAt:Date.now(),recordedByUid:currentUserInfo.uid,recordedByName:currentUserInfo.name||'',source:'clock_review'};
+
+        }
+
+        await updateDoc(ref,{assignments:day.assignments.map(x=>x.uid===record.uid?next:x)});
+
+        await writeAuditLog({db,appId,actor:currentUserInfo,action:'REVIEW_CLOCK_ATTENDANCE',targetType:'attendance',targetId:record.date+'_'+record.uid,detail:review});
+
+    };
 
     const monthAssignments = useMemo(() => Object.entries(shifts || {}).flatMap(([date, day]) => {
 
@@ -3599,7 +3662,7 @@ const AttendanceView = ({ users = [], currentDate, db, appId, shifts = {}, shift
 
             personal: '事假',
 
-            menstrual: '生理假'
+            menstrual: '生理假', natural_disaster: '天然災害假'
 
         };
 
@@ -3611,13 +3674,13 @@ const AttendanceView = ({ users = [], currentDate, db, appId, shifts = {}, shift
 
         // 11.16.6.3：出勤頁預估扣薪必須與薪資結算使用同一基數，避免生理假畫面顯示錯誤金額。
 
-        const structuredBase = Number(selectedUser?.baseSalary || 0) + Number(selectedUser?.attendanceBonus || 0);
+        const structuredBase = salaryCore(salaryForMonth(selectedUser||{},targetMonth));
 
         const base = Number(selectedUser?.salarySettlementBase || (structuredBase > 0 ? structuredBase : 0) || selectedUser?.salaryAmount || selectedUser?.salary || 0);
 
         const hourly = base > 0 ? base / 30 / 8 : 0;
 
-        const deduction = ['病假', '生理假'].includes(leaveLabel) ? hourly * hours * 0.5 : leaveLabel === '事假' ? hourly * hours : 0;
+        const deduction = assign.useComp ? 0 : ['病假','生理假'].includes(leaveLabel) ? hourly*hours*0.5 : ['事假','天然災害假','natural_disaster'].includes(leaveLabel) ? hourly*hours : 0;
 
         return { ...assign, leaveLabel, hours, deduction, reason: assign.note || assign.reason || '未填寫理由' };
 
@@ -3627,7 +3690,7 @@ const AttendanceView = ({ users = [], currentDate, db, appId, shifts = {}, shift
 
     const overtimeRows = useMemo(() => monthAssignments
 
-        .filter(assign => assign.type !== 'LEAVE' && Number(assign.otHours) !== 0 && assign.otConfirmed)
+        .filter(assign => assign.type !== 'LEAVE' && Number(assign.otHours||0) !== 0 && assign.otConfirmed)
 
         .map(assign => ({
 
@@ -3701,19 +3764,9 @@ const AttendanceView = ({ users = [], currentDate, db, appId, shifts = {}, shift
 
     }), [shifts, selectedUser?.uid, targetYear, targetMonth, shiftTypes]);
 
-    const annualEntitledHours = useMemo(() => {
+    const annual = annualForMonth(selectedUser,shifts,targetMonth,shiftTypes);
 
-        const manuallySetHours = Number(selectedUser?.annualLeaveHours || selectedUser?.annualHours || 0);
-
-        if (manuallySetHours > 0) return manuallySetHours;
-
-        return getAnnualLeaveHours(selectedUser?.startDate || selectedUser?.hireDate || selectedUser?.contractStart || '');
-
-    }, [selectedUser]);
-
-    const annualUsedHours = Number(yearlyTimeStats?.yearStats?.usedAnnualHours || 0);
-
-    const annualRemainingHours = Math.max(0, annualEntitledHours - annualUsedHours);
+    const annualEntitledHours=annual.entitlement, annualUsedHours=annual.used, annualRemainingHours=annual.remaining;
 
     const compRemainingHours = Number(yearlyTimeStats?.balance || 0);
 
@@ -3755,7 +3808,7 @@ const AttendanceView = ({ users = [], currentDate, db, appId, shifts = {}, shift
 
                     <div><h2 className="font-bold flex items-center gap-2 text-indigo-700"><FileCheck/> 出勤統計</h2><p className="text-xs text-gray-400 mt-1">整合請假、特休、加班、補休與打卡；本月結算鎖定後，明細保留為唯讀紀錄。</p></div>
 
-                    <div className="flex gap-2 flex-wrap"><input type="month" value={targetMonth} onChange={e=>setTargetMonth(e.target.value)} className="border rounded px-2 py-1.5 focus:outline-none" />{isSuperAdmin && <select value={selectedUid} onChange={e=>setSelectedUid(e.target.value)} className="border rounded px-2 py-1.5 min-w-[130px]">{activeUsers.map(user => <option key={user.uid} value={user.uid}>{user.name}</option>)}</select>}<button onClick={handleExportCSV} className="bg-green-50 text-green-700 border border-green-200 px-3 py-1.5 rounded font-bold shadow-sm hover:bg-green-100 flex items-center gap-1"><Download size={16}/><span className="hidden sm:inline">匯出明細</span></button></div>
+                    <div className="flex gap-2 flex-wrap"><input type="month" value={targetMonth} onChange={e=>setTargetMonth(e.target.value)} className="border rounded px-2 py-1.5 focus:outline-none" />{canReview && <select value={selectedUid} onChange={e=>setSelectedUid(e.target.value)} className="border rounded px-2 py-1.5 min-w-[130px]">{activeUsers.map(user => <option key={user.uid} value={user.uid}>{user.name}</option>)}</select>}<button onClick={handleExportCSV} className="bg-green-50 text-green-700 border border-green-200 px-3 py-1.5 rounded font-bold shadow-sm hover:bg-green-100 flex items-center gap-1"><Download size={16}/><span className="hidden sm:inline">匯出明細</span></button></div>
 
                 </div>
 
@@ -3791,7 +3844,7 @@ const AttendanceView = ({ users = [], currentDate, db, appId, shifts = {}, shift
 
                         <div className="text-3xl font-black text-purple-700 mt-1">{remainingHoursLabel(annualRemainingHours)}</div>
 
-                        <div className="text-[10px] text-gray-500 mt-2">年度額度 {remainingHoursLabel(annualEntitledHours)}｜已用 {remainingHoursLabel(annualUsedHours)}</div>
+                        <div className="text-[10px] text-gray-500 mt-2">週年額度 {remainingHoursLabel(annualEntitledHours)}｜已用 {remainingHoursLabel(annualUsedHours)}</div><div className="text-[10px] text-purple-700">{annual.start || "尚未取得"} ～ {annual.end || "-"}</div>
 
                     </div>
 
@@ -3859,7 +3912,7 @@ const AttendanceView = ({ users = [], currentDate, db, appId, shifts = {}, shift
 
             <div className="bg-white border rounded-xl overflow-hidden">
 
-                <div className="p-4 border-b bg-gray-50 flex items-center justify-between"><div><h3 className="font-bold text-gray-700">請假、特休明細</h3><p className="text-xs text-gray-400 mt-1">完整保留假別、時數、申請理由與病假／事假扣薪影響。</p></div>{isSuperAdmin && <button onClick={()=>setView && setView('payroll')} className="text-xs bg-indigo-600 text-white px-3 py-2 rounded-lg font-bold">前往薪資結算</button>}</div>
+                <div className="p-4 border-b bg-gray-50 flex items-center justify-between"><div><h3 className="font-bold text-gray-700">請假、特休明細</h3><p className="text-xs text-gray-400 mt-1">完整保留假別、時數、申請理由與病假／事假扣薪影響。</p></div>{canReview && <button onClick={()=>setView && setView('payroll')} className="text-xs bg-indigo-600 text-white px-3 py-2 rounded-lg font-bold">前往薪資結算</button>}</div>
 
                 {leaveRows.length === 0 ? <div className="p-6 text-center text-gray-400 text-sm">本月沒有請假或特休紀錄</div> : <div className="divide-y">{leaveRows.map((row, index) => <div key={`${row.date}-${index}`} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2"><div><div className="font-bold text-gray-800">{row.date}　{row.leaveLabel}　{row.hours} 小時</div><div className="text-xs text-gray-500 mt-1">理由／備註：{row.reason}</div></div><div className={row.deduction > 0 ? 'font-black text-red-600' : 'font-black text-green-600'}>{row.deduction > 0 ? `預估扣薪 -$${Number(row.deduction).toLocaleString('zh-TW', { minimumFractionDigits:Number.isInteger(row.deduction) ? 0 : 2, maximumFractionDigits:2 })}` : '扣薪 $0'}</div></div>)}</div>}
 
@@ -3877,11 +3930,13 @@ const AttendanceView = ({ users = [], currentDate, db, appId, shifts = {}, shift
 
  
 
+            {canReview && <details className="bg-amber-50 border rounded-xl p-4 text-sm"><summary className="font-bold cursor-pointer">歷年屆期未休特休核對（非自動欠薪判定）</summary>{annualExpiryRows(selectedUser,shifts,taipeiToday(),shiftTypes).map(x=><div key={x.start} className="mt-2">{x.start}～{x.closing}：依現存班表尚有 {x.remaining}H，請核對已折發工資／雙方協議遞延及歷史紀錄。</div>)}</details>}
+
             <div className="bg-white rounded-xl border overflow-hidden">
 
                 <div className="p-4 bg-gray-50 border-b"><h3 className="font-bold text-gray-700">每日出勤與打卡明細</h3></div>
 
-                {loading ? <div className="p-8 text-center text-gray-400">載入中...</div> : summary.userRecords.length === 0 ? <div className="p-8 text-center text-gray-400">本月尚無打卡紀錄</div> : <div className="overflow-x-auto"><table className="w-full text-sm text-left"><thead className="bg-gray-50 text-gray-500 font-bold border-b"><tr><th className="p-3">日期</th><th className="p-3">班別</th><th className="p-3 text-center">上班打卡</th><th className="p-3 text-center">下班打卡</th><th className="p-3">狀態</th></tr></thead><tbody>{summary.userRecords.map((record,index) => { const abnormal = record.status.some(status => status !== '正常'); return <tr key={`${record.date}-${index}`} className="border-b hover:bg-gray-50"><td className="p-3 font-mono text-gray-600">{record.date.substring(5)}</td><td className="p-3 text-xs text-gray-600">{record.shiftInfo?.label || '-'}</td><td className="p-3 text-center font-bold">{record.in || '-'}</td><td className="p-3 text-center font-bold">{record.out || '-'}</td><td className="p-3">{abnormal ? <span className="text-red-600 bg-red-50 px-2 py-0.5 rounded text-xs font-bold">{record.status.join(', ')}</span> : <span className="text-green-600 bg-green-50 px-2 py-0.5 rounded text-xs font-bold">正常</span>}</td></tr> })}</tbody></table></div>}
+                {loading ? <div className="p-8 text-center text-gray-400">載入中...</div> : summary.userRecords.length === 0 ? <div className="p-8 text-center text-gray-400">本月尚無排班或打卡紀錄</div> : <div className="overflow-x-auto"><table className="w-full text-sm text-left"><thead className="bg-gray-50 text-gray-500 font-bold border-b"><tr><th className="p-3">日期</th><th className="p-3">班別</th><th className="p-3 text-center">上班打卡</th><th className="p-3 text-center">下班打卡</th><th className="p-3">狀態</th>{canReview&&<th className="p-3">核對</th>}</tr></thead><tbody>{summary.userRecords.map((record,index) => { const abnormal = record.status.some(status => status !== '正常'); return <tr key={`${record.date}-${index}`} className="border-b hover:bg-gray-50"><td className="p-3 font-mono text-gray-600">{record.date.substring(5)}</td><td className="p-3 text-xs text-gray-600">{record.shiftInfo?.label || '-'}</td><td className="p-3 text-center font-bold">{record.in || '-'}</td><td className="p-3 text-center font-bold">{record.out || '-'}</td><td className="p-3">{abnormal ? <span className="text-red-600 bg-red-50 px-2 py-0.5 rounded text-xs font-bold">{record.status.join(', ')}</span> : <span className="text-green-600 bg-green-50 px-2 py-0.5 rounded text-xs font-bold">正常</span>}</td>{canReview&&<td className="p-2">{record.date<taipeiToday()&&record.assignment?.type==='WORK'&&payrollLockInfo.status!=='locked'&&record.status.join()!=='正常'&&record.status.join()!=='已核對／不扣薪'&&<div className="flex flex-col gap-1"><button className="border rounded px-2 py-1" onClick={()=>reviewPunch(record,false)}>已核對／不扣薪</button>{(record.late>0||record.early>0)&&!!record.in&&!!record.out&&<button className="bg-indigo-600 text-white rounded px-2 py-1" onClick={()=>reviewPunch(record,true)}>確認異常</button>}</div>}</td>}</tr> })}</tbody></table></div>}
 
             </div>
 
@@ -3937,7 +3992,7 @@ const DashboardView = ({ dbData, currentDate, setView, isSuperAdmin }) => {
 
     const payrollMonthStr = `${payrollBaseDate.getFullYear()}-${String(payrollBaseDate.getMonth() + 1).padStart(2, '0')}`;
 
-    const activeUsers = Object.values(dbData.users || {}).filter(user => !user.isResigned && !user.isViewer);
+    const activeUsers = Object.values(dbData.users || {}).filter(user => !hasExited(user) && !user.isViewer);
 
     const todayShiftData = dbData.shifts?.[todayStr] || { assignments: [] };
 
@@ -4105,7 +4160,7 @@ const CalendarView = ({ currentDate, setCurrentDate, dbData, currentUserInfo, db
 
     const activeUsers = useMemo(() => {
 
-        return Object.values(users || {}).filter(user => !user.isResigned && !user.isViewer);
+        return Object.values(users || {}).filter(user => !hasExited(user) && !user.isViewer);
 
     }, [users]);
 
@@ -4243,27 +4298,7 @@ const CalendarView = ({ currentDate, setCurrentDate, dbData, currentUserInfo, db
 
  
 
-    const getDefaultShiftCode = (user, dateObj) => {
-
-        const dayOfWeek = dateObj.getDay();
-
-        const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
-
-        const isManagement = user?.role === 'boss' || user?.role === 'supervisor' || user?.isAdmin === true || user?.isManager === true;
-
- 
-
-        // 六、日：所有在職人員補 09O。
-
-        // 週一至週五：主管、店長補 09O；其餘員工補 09A。
-
-        if (isWeekend || isManagement) return '09O';
-
-        return '09A';
-
-    };
-
- 
+    const getDefaultShiftCode = () => '09O';
 
     const handleAutoFillMonthlyShifts = async () => {
 
@@ -4277,11 +4312,7 @@ const CalendarView = ({ currentDate, setCurrentDate, dbData, currentUserInfo, db
 
             `確定要自動填補 ${year} 年 ${month + 1} 月所有「空白班別」嗎？\n\n` +
 
-            '• 六、日：自動填入 09O\n' +
-
-            '• 週一至週五：一般員工填入 09A\n' +
-
-            '• 主管、店長：不分平假日皆填入 09O\n\n' +
+            '• 所有在職員工、不分平假日：09O\n\n' +
 
             '系統只會補空白班別，不會覆蓋既有班別、休假或店休。'
 
@@ -4290,6 +4321,10 @@ const CalendarView = ({ currentDate, setCurrentDate, dbData, currentUserInfo, db
         if (!confirmed) return;
 
  
+
+        if (await lockedMonth(db,appId,monthStr)) return alert('本月薪資已鎖定，不可自動填補。');
+
+        if (!(dbData.shiftTypes||DEFAULT_SHIFT_TYPES).some(x=>x.id==='09O')) return alert('找不到 09O 班別，請先設定。');
 
         setIsAutoFilling(true);
 
@@ -4320,6 +4355,8 @@ const CalendarView = ({ currentDate, setCurrentDate, dbData, currentUserInfo, db
  
 
                 activeUsers.forEach(user => {
+
+                    if (!employedOn(user,dateStr)) return;
 
                     const existingAssignment = nextAssignments.find(item => item.uid === user.uid);
 
@@ -4609,7 +4646,7 @@ const CalendarView = ({ currentDate, setCurrentDate, dbData, currentUserInfo, db
 
                             <div className="bg-indigo-50 border border-indigo-100 rounded-lg px-3 py-2 text-xs text-indigo-900">
 
-                                <span className="font-bold">自動填補規則：</span> 六、日填入 <span className="font-bold">09O</span>；週一至週五一般員工填入 <span className="font-bold">09A</span>；主管、店長不分平假日填入 <span className="font-bold">09O</span>。只填補空白班別，休假與已排班別不會變動。
+                                <span className="font-bold">自動填補規則：</span> 平日、假日與所有職務皆填入 <span className="font-bold">09O</span>；既有班別、休假及店休維持原狀。只填補空白班別，休假與已排班別不會變動。
 
                             </div>
 
@@ -4679,7 +4716,7 @@ const ShiftModal = ({ dateStr, onClose, dbData, currentUserInfo, setEditingEvent
 
   
 
-    const safeUsers = Object.values(users).filter(u => !u.isResigned || dayData.assignments?.some(a=>a.uid===u.uid));
+    const safeUsers = Object.values(users).filter(u => employedOn(u,dateStr) || dayData.assignments?.some(a=>a.uid===u.uid));
 
     const isClosed = dayData.isClosed === true;
 
@@ -4705,7 +4742,7 @@ const getYearlyBalance = (uid, yearToFind) => {
 
  
 
-    const update = async (newData) => { await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'shifts', dateStr), { ...dayData, ...newData }, { merge: true }); setExpanded(null); };
+    const update = async (newData) => { if(await lockedMonth(db,appId,dateStr.slice(0,7)))throw new Error("本月薪資已鎖定"); await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'shifts', dateStr), { ...dayData, ...newData }, { merge: true }); setExpanded(null); };
 
     
 
@@ -4809,7 +4846,6 @@ const getYearlyBalance = (uid, yearToFind) => {
 
     const getAttendanceAnomalyLabel = kind => kind === 'early_leave' ? '早退' : kind === 'late' ? '遲到' : kind === 'other' ? '其他未出勤' : '曠職';
 
-
     // 11.16.6.6 天然災害假：僅主管／管理員可登記；不視為曠職、事假或影響全勤。
 
     const recordNaturalDisasterLeave = async (user, existingAssign) => {
@@ -4894,10 +4930,15 @@ const getYearlyBalance = (uid, yearToFind) => {
 
     };
 
-
     const recordAttendanceAnomaly = async (user, existingAssign) => {
 
         if (!canManageAttendance || isReadOnly) return alert('只有管理員或主管可以登記出勤異常。');
+
+        if(await lockedMonth(db,appId,monthStr)) return alert("本月薪資已鎖定。");
+
+        if(existingAssign?.type==="LEAVE")return alert("請先核對既有假單，避免重複扣薪。");
+
+        if(!['WORK','ABSENCE'].includes(existingAssign?.type))return alert('請先設定當日原始班別，再登記出勤異常。');
 
         const shiftCode = existingAssign?.shiftCode || null;
 
@@ -4914,7 +4955,6 @@ const getYearlyBalance = (uid, yearToFind) => {
         const absenceKind = kindMap[String(typeRaw).trim()];
 
         if (!absenceKind) return alert('請輸入 1、2、3 或 4。');
-
 
         // 11.16.6.7：直接輸入異常時間區間；班別起訖時間自動帶入，不以班別計薪工時反推遲到／早退。
 
@@ -5006,7 +5046,7 @@ const getYearlyBalance = (uid, yearToFind) => {
 
             absenceHours = Math.min(scheduledHours, ceilToHalfHour(Number(input)));
 
-            actualAbsentMinutes = Math.round(Number(input) * 60);
+            actualAbsentMinutes = Math.min(scheduledHours*60,Math.round(Number(input)*60));
 
             actualWorkHours = Math.max(0, scheduledHours - absenceHours);
 
@@ -5020,8 +5060,7 @@ const getYearlyBalance = (uid, yearToFind) => {
 
             : `${absenceKind === 'other' ? '其他未出勤' : `${getAttendanceAnomalyLabel(absenceKind)}區間 ${anomalyStart}–${anomalyEnd}`}\n考勤時數 ${absenceHours}H`;
 
-        if (!window.confirm(`確定登記 ${user.name} 於 ${dateStr}：\n\n${summary}\n\n未出勤 ${absenceHours}H 將自動帶入當月薪資扣薪。`)) return;
-
+        if (!window.confirm(`確定登記 ${user.name} 於 ${dateStr}：\n\n${summary}\n\n實際未出勤時數將帶入當月薪資扣薪；考勤級距僅供統計。`)) return;
 
         const next = Array.isArray(dayData.assignments) ? [...dayData.assignments] : [];
 
@@ -5047,10 +5086,11 @@ const getYearlyBalance = (uid, yearToFind) => {
 
     };
 
-
     const cancelAttendanceAnomaly = async (user, assignment) => {
 
         if (!canManageAttendance || assignment?.type !== 'ABSENCE') return;
+
+        if(await lockedMonth(db,appId,monthStr))return alert("本月薪資已鎖定。");
 
         const label = getAttendanceAnomalyLabel(assignment.absenceKind);
 
@@ -5062,12 +5102,13 @@ const getYearlyBalance = (uid, yearToFind) => {
 
         const next = (Array.isArray(dayData.assignments) ? dayData.assignments : []).filter(item => item.uid !== user.uid);
 
+        if(assignment.shiftCode)next.push({uid:user.uid,type:"WORK",shiftCode:assignment.shiftCode});
+
         await update({ assignments:next });
 
         await writeAuditLog({ db, appId, actor:currentUserInfo, action:'CANCEL_ATTENDANCE_ANOMALY', targetType:'attendance', targetId:`${dateStr}_${user.uid}`, detail:{ employeeName:user.name || '', date:dateStr, previousKind:assignment.absenceKind || 'absence', previousHours:Number(assignment.absenceHours || 0), correctionReason:reason.trim() } });
 
     };
-
 
     const updateShiftCode = (uid, code) => {
 
@@ -5093,6 +5134,10 @@ const getYearlyBalance = (uid, yearToFind) => {
 
         if (isClosed) return alert("本日店休");
 
+        if (await lockedMonth(db,appId,monthStr)) return alert("本月已鎖定。");
+
+        if (!employedOn(users[uid],dateStr)) return alert("不在任職期間。");
+
         // 🟡 判斷是否為「請假」類型 (LEAVE)
 
         if (type === 'LEAVE') {
@@ -5110,6 +5155,10 @@ const getYearlyBalance = (uid, yearToFind) => {
                 const defaultLeaveHours = resolveDefaultLeaveHours(baseAssign, shiftsDef || DEFAULT_SHIFT_TYPES);
 
                 const leaveHours = customLeaveHours !== null && customLeaveHours !== undefined ? normalizeCustomLeaveHours(customLeaveHours, defaultLeaveHours) : resolveLeaveHours(baseAssign, shiftsDef || DEFAULT_SHIFT_TYPES);
+
+                if (lType==="annual" && leaveHours>annualAccount(users[uid],shifts,dateStr,shiftsDef,dateStr).remaining) return alert("所選日期的週年特休額度不足；如有遞延或歷史差異請先核對。");
+
+                if (useComp && ['sick','personal'].includes(lType) && getCompBalanceBeforeDate({shifts,uid,leaveDate:dateStr,shiftTypes:shiftsDef}).balance<leaveHours)return alert('請假日前可用補休不足。');
 
                 const leaveEntry = { uid, type: 'LEAVE', leaveType: lType, leaveHours, shiftCode: baseAssign?.shiftCode || null, subUid: subUid || null, useComp: ['sick', 'personal'].includes(lType) ? useComp : false, timestamp: Date.now() };
 
@@ -5174,6 +5223,8 @@ const getYearlyBalance = (uid, yearToFind) => {
                         : (Number(baseAssign?.leaveHours) > 0 ? Number(baseAssign.leaveHours) : defaultLeaveHours);
 
  
+
+                    if(lType==="annual" && requestLeaveHours>annualAccount(users[uid],shifts,dateStr,shiftsDef,dateStr).remaining) return alert("所選日期的週年特休額度不足。");
 
                     const duplicatedReqs = (requests || []).filter(r => r.type === 'leave_request' && (r.uid === currentUserInfo.uid) && r.date === dateStr);
 
@@ -5939,7 +5990,7 @@ const SalaryView = ({ users, shifts, shiftTypes = DEFAULT_SHIFT_TYPES, currentDa
 
         let list = isPrivileged ? Object.values(users) : [currentUserInfo];
 
-        if (!showResigned) list = list.filter(u => !u.isResigned);
+        if (!showResigned) list = list.filter(u => !hasExited(u));
 
         return list;
 
@@ -5955,7 +6006,9 @@ const calc = (uid) => {
 
     const uObj = users[uid];
 
-    const annualLimitHours = getAnnualLeaveHours(uObj?.startDate);
+    const annual = annualForMonth(uObj,shifts,targetMonth,shiftTypes);
+
+    const annualLimitHours = annual.entitlement;
 
     let tenureText = "資料未建檔";
 
@@ -5995,7 +6048,7 @@ const calc = (uid) => {
 
     const gasTotal = (gasReceipts?.[targetMonth]?.[uid] || []).reduce((sum, r) => sum + r.amount, 0);
 
-    return { monthStats, yearStats, balance, otHistory, monthOtHistory, targetYear, annualLimitHours, gasTotal, tenureText };
+    return { monthStats, yearStats, balance, otHistory, monthOtHistory, targetYear, annualLimitHours, annual, gasTotal, tenureText };
 
 };
 
@@ -6045,7 +6098,7 @@ const calc = (uid) => {
 
                                 <span><Gift className="w-3 h-3 inline mr-1"/> 特休時數帳戶（獨立，不扣補休）</span>
 
-                                <span className="bg-white px-2 rounded text-indigo-600">剩餘: {Math.max(0, s.annualLimitHours - s.yearStats.usedAnnualHours)} 小時</span>
+                                <span className="bg-white px-2 rounded text-indigo-600">剩餘: {s.annual.remaining} 小時</span>
 
                             </div>
 
@@ -6055,9 +6108,9 @@ const calc = (uid) => {
 
                                 <div>⏳ 系統年資: {s.tenureText}</div>
 
-                                <div>🎯 年度總額: {s.annualLimitHours} 小時</div>
+                                <div>🎯 週年總額: {s.annualLimitHours} 小時</div>
 
-                                <div>🏃 年度已休: {s.yearStats.usedAnnualHours} 小時</div>
+                                <div>🏃 週年已休: {s.annual.used} 小時</div><div className="col-span-2">{s.annual.start||"-"} ～ {s.annual.end||"-"}</div>
 
                             </div>
 
@@ -6219,7 +6272,6 @@ const EmployeePayslipView = ({ db, appId, currentUserInfo }) => {
 
     }, [db, appId, currentUserInfo.uid]);
 
-
     const money = value => { const amount = Number(value || 0); return `$${amount.toLocaleString('zh-TW', { minimumFractionDigits:Number.isInteger(amount) ? 0 : 2, maximumFractionDigits:2 })}`; };
 
     return (
@@ -6249,6 +6301,8 @@ const EmployeePayslipView = ({ db, appId, currentUserInfo }) => {
                         </div>
 
                         <div className="border rounded-xl divide-y text-sm">
+
+                            {PAY_COMPONENTS.filter(([k])=>slip.components?.[k]!==undefined).map(([k,label])=><div key={k} className="flex justify-between p-3"><span>{label}</span><b>{money(slip.components[k])}</b></div>)}
 
                             <div className="flex justify-between p-3"><span>病假 {slip.sickHours || 0}H（半薪）</span><b>-{money(slip.sickDeduction)}</b></div>
 
@@ -6280,16 +6334,17 @@ const EmployeePayslipView = ({ db, appId, currentUserInfo }) => {
 
 };
 
-
 // 💰 薪資管理 (PayrollView)
 
 // ==========================================
 
-const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, shiftTypes = DEFAULT_SHIFT_TYPES, currentUserInfo, isSuperAdmin }) => {
+const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, shiftTypes = DEFAULT_SHIFT_TYPES, currentUserInfo, isSuperAdmin, signatures=[] }) => {
 
     const [targetMonth, setTargetMonth] = useState(`${currentDate.getFullYear()}-${String(currentDate.getMonth()+1).padStart(2,'0')}`);
 
     const [payrollData, setPayrollData] = useState({});
+
+    const [publishedSlips,setPublishedSlips]=useState({});
 
     const [payrollHistory, setPayrollHistory] = useState({});
 
@@ -6355,6 +6410,8 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
                 setPayrollData(data.records || {});
 
+                setPublishedSlips(data.publishedPayslips||{});
+
                 setPayrollStatus(data.status || 'draft');
 
                 setPayrollLockedAt(data.lockedAt || null);
@@ -6364,6 +6421,8 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
             } else {
 
                 setPayrollData({});
+
+                setPublishedSlips({});
 
                 setPayrollStatus('draft');
 
@@ -6393,7 +6452,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
                 if (recentMonthOptions.includes(docSnap.id)) {
 
-                    nextHistory[docSnap.id] = docSnap.data().records || {};
+                    nextHistory[docSnap.id] = {...(docSnap.data().records||{}), __locked:docSnap.data().status==='locked', __slips:docSnap.data().publishedPayslips||{}};
 
                 }
 
@@ -6413,7 +6472,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
     const updatePayroll = async (uid, field, value) => {
 
-        if (payrollStatus === 'locked') return alert('本月薪資已鎖定。如需調整，請先由管理員解除鎖定。');
+        if (payrollStatus === 'locked' || await lockedMonth(db,appId,targetMonth)) return alert('本月薪資已鎖定。如需調整，請先由管理員解除鎖定。');
 
         const newData = {
 
@@ -6463,6 +6522,8 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
         if (!isSuperAdmin) return alert('只有管理員可以確認、鎖定或解除本月薪資。');
 
+        if(payrollStatus==='locked'&&nextStatus==='locked')return;
+
         const isLocking = nextStatus === 'locked';
 
         const confirmed = nextStatus === 'confirmed';
@@ -6473,7 +6534,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
         const publishedPayslips = isLocking ? Object.fromEntries(
 
-            users.map(employee => {
+            users.filter(employee=>!employee.isViewer && (!hireDateOf(employee)||hireDateOf(employee)<=monthEnd(targetMonth)) && (!employee.resignationDate||employee.resignationDate>=targetMonth+"-01")).map(employee => {
 
                 const record = payrollData[employee.uid] || {};
 
@@ -6485,7 +6546,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
                     baseSalary:summary.baseSalary, attendanceBonus:summary.attendanceBonus,
 
-                    fixedAllowance:summary.fixedAllowance, hourlyRate:summary.hourlyRate,
+                    fixedAllowance:summary.fixedAllowance, components:summary.components, configuredAttendanceBonus:summary.configuredAttendanceBonus, hourlyRate:summary.hourlyRate,
 
                     gasCapped:summary.gasCapped, subsidy:summary.subsidy,
 
@@ -6677,7 +6738,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
             if (assignment.type === 'ABSENCE') {
 
-                const absenceHours = Math.max(0, Number(assignment.absenceHours || 0));
+                const absenceHours = Math.max(0, Math.min(Number(assignment.scheduledHours||Infinity), assignment.absenceKind==="absence" ? Number(assignment.absenceHours||0) : Number(assignment.actualAbsentMinutes)>0 ? Number(assignment.actualAbsentMinutes)/60 : Number(assignment.absenceHours||0)));
 
                 summary.absenceHours += absenceHours;
 
@@ -6729,7 +6790,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
             if (normalizedLeaveType === 'sick') {
 
-                summary.sickHours += leaveHours;
+                summary.sickHours += assignment.useComp ? 0 : leaveHours;
 
                 summary.sickDetails.push(detail);
 
@@ -6739,7 +6800,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
             if (normalizedLeaveType === 'personal') {
 
-                summary.personalHours += leaveHours;
+                summary.personalHours += assignment.useComp ? 0 : leaveHours;
 
                 summary.personalDetails.push(detail);
 
@@ -6845,50 +6906,23 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
     // 11.16：依薪資歷程解析指定月份適用的薪資結構；舊資料沒有歷程時維持原欄位相容。
 
-    const getSalaryStructureForMonth = (user, monthStr) => {
-
-        const histories = Array.isArray(user?.salaryHistory) ? [...user.salaryHistory] : [];
-
-        const monthStart = `${monthStr}-01`;
-
-        const matched = histories.filter(item => item?.effectiveFrom && item.effectiveFrom <= monthStart).sort((a,b)=>String(b.effectiveFrom).localeCompare(String(a.effectiveFrom)))[0];
-
-        if (matched) return { baseSalary:getNumber(matched.baseSalary), attendanceBonus:getNumber(matched.attendanceBonus), fixedAllowance:getNumber(matched.fixedAllowance), salaryHistoryId:matched.id || matched.effectiveFrom, effectiveFrom:matched.effectiveFrom };
-
-        const legacyTotal = getNumber(user?.salaryAmount || 0);
-
-        return { baseSalary:getNumber(user?.baseSalary ?? (legacyTotal > 3000 ? legacyTotal - 3000 : legacyTotal)), attendanceBonus:getNumber(user?.attendanceBonus ?? (legacyTotal > 3000 ? 3000 : 0)), fixedAllowance:getNumber(user?.fixedAllowance || 0), salaryHistoryId:'legacy', effectiveFrom:'' };
-
-    };
-
-
-    const getSettlementBase = (user, record = {}) => {
-
-        const legacyTotal = getNumber(user?.salaryAmount || record.base);
-
-        const baseSalary = getNumber(record.baseSalary ?? user?.baseSalary ?? (legacyTotal > 3000 ? legacyTotal - 3000 : legacyTotal));
-
-        const attendanceBonus = getNumber(record.attendanceBonus ?? user?.attendanceBonus ?? (legacyTotal > 3000 ? 3000 : 0));
-
-        return getNumber(record.settlementBase || (baseSalary + attendanceBonus));
-
-    };
-
- 
+    const getSalaryStructureForMonth = salaryForMonth;
 
     const getPayrollSummary = (user, record = {}, monthStr = targetMonth) => {
 
-        const settlementBase = getSettlementBase(user, record);
+        const salaryStructure=getSalaryStructureForMonth(user,monthStr);
+
+        const payFields={...salaryStructure,...Object.fromEntries(['baseSalary','attendanceBonus','fixedAllowance',...PAY_COMPONENTS.map(([k])=>k)].filter(k=>record[k]!==undefined&&record[k]!=='').map(k=>[k,amountOf(record[k])]))};
+
+        const settlementBase = amountOf(record.settlementBase)||salaryCore(payFields);
 
         const hourlyRate = settlementBase > 0 ? settlementBase / 30 / 8 : 0;
 
         const leaveSummary = getLeaveSummary(user.uid, monthStr);
 
-        const annualUsedYearHours = getAnnualLeaveYearStats(user.uid, String(monthStr || targetMonth).slice(0, 4));
+        const annual = annualForMonth(user,shifts,monthStr,shiftTypes);
 
-        const annualEntitledHours = getAnnualLeaveHours(user?.startDate || user?.hireDate || user?.contractStart || '');
-
-        const annualRemainingHours = Math.max(0, annualEntitledHours - annualUsedYearHours);
+        const annualUsedYearHours=annual.used, annualEntitledHours=annual.entitlement, annualRemainingHours=annual.remaining;
 
         const menstrualYearStats = getMenstrualYearStats(user.uid, String(monthStr || targetMonth).slice(0, 4));
 
@@ -6908,11 +6942,25 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
         const gasCapped = Math.min(gasTotal, 500);
 
-        const salaryStructure = getSalaryStructureForMonth(user, monthStr);
+        const components=Object.fromEntries(PAY_COMPONENTS.map(([k])=>[k,amountOf(payFields[k])]));
+
+        const componentTotal=Object.values(components).reduce((n,v)=>n+v,0);
 
         const baseSalary = getNumber(record.baseSalary ?? salaryStructure.baseSalary);
 
-        const attendanceBonus = getNumber(record.attendanceBonus ?? salaryStructure.attendanceBonus);
+        const configuredAttendanceBonus = getNumber(record.attendanceBonus ?? salaryStructure.attendanceBonus);
+
+        const hire=hireDateOf(user), hireMonth=hire.slice(0,7);
+
+        const attendanceEligible=(!hire || monthStr>hireMonth) && (!user.resignationDate||user.resignationDate.slice(0,7)>=monthStr);
+
+        const hasPersonalOrAbsence=leaveSummary.personalDetails.some(x=>x.hours>0&&!x.useComp) || leaveSummary.absenceDetails.some(x=>x.kind==='absence');
+
+        const policyApplies=signatures.some(x=>x.uid===user.uid&&isCContract(x)&&String(x.customData.serviceTermsEffectiveDate||'9999-12-31')<=monthStr+'-01');
+
+        // Monthly eligibility; do not claw back past pay or automatically withhold later months.
+
+        const attendanceBonus=policyApplies?(attendanceEligible&&!hasPersonalOrAbsence?configuredAttendanceBonus:0):configuredAttendanceBonus;
 
         const fixedAllowance = getNumber(record.fixedAllowance ?? salaryStructure.fixedAllowance);
 
@@ -6938,7 +6986,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
         const regularPay = baseSalary + attendanceBonus;
 
-        const totalAdditions = gasCapped + fixedAllowance + subsidy + birthdayBonus + festivalBonus + yearBonus + manualAdjustment + customIncomeTotal;
+        const totalAdditions = componentTotal + gasCapped + fixedAllowance + subsidy + birthdayBonus + festivalBonus + yearBonus + manualAdjustment + customIncomeTotal;
 
         const grossPay = regularPay + totalAdditions;
 
@@ -6962,11 +7010,11 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
         return {
 
-            settlementBase, baseSalary, attendanceBonus, fixedAllowance, regularPay, grossPay,
+            settlementBase, baseSalary, attendanceBonus, configuredAttendanceBonus, components, fixedAllowance, regularPay, grossPay,
 
             hourlyRate, leaveSummary, menstrualYearStats,
 
-            annualUsedYearHours, annualEntitledHours, annualRemainingHours,
+            annualUsedYearHours, annualEntitledHours, annualRemainingHours, annual,
 
             sickDeduction, menstrualDeduction, personalDeduction, absenceDeduction, naturalDisasterDeduction, gasTotal, gasCapped, subsidy,
 
@@ -6984,7 +7032,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
     const availableUsers = useMemo(() => {
 
-        return users.filter(user => showResigned ? true : !user.isResigned);
+        return users.filter(user => showResigned ? true : !hasExited(user));
 
     }, [users, showResigned]);
 
@@ -7210,6 +7258,14 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
                 const record = payrollData[user.uid] || {};
 
+                if(payrollStatus==='locked'){
+
+                    const slip=publishedSlips[user.uid];
+
+                    return <div key={user.uid} className="bg-white border rounded-xl p-4 space-y-2"><h3 className="font-bold">{user.name}｜{targetMonth} 已鎖定</h3>{slip?<><div className="font-bold">應實發 {formatMoney(slip.netPay)}</div><div>銀行轉帳 {formatMoney(slip.bankTransfer)}／現金 {formatMoney(slip.cashPayment)}</div><details><summary>薪資明細</summary><div className="mt-3 text-sm space-y-1">{[['基本薪資',slip.baseSalary],['全勤獎金',slip.attendanceBonus],['固定津貼',slip.fixedAllowance],...PAY_COMPONENTS.map(([k,label])=>[label,slip.components?.[k]]),['油資',slip.gasCapped],['生日禮金',slip.birthdayBonus],['三節禮金',slip.festivalBonus],['其他加項合計',slip.totalAdditions],['扣款合計',slip.totalDeductions]].filter(x=>x[1]!==undefined).map(([label,value])=><div key={label} className="flex justify-between"><span>{label}</span><b>{formatMoney(value)}</b></div>)}</div><button className="border rounded px-3 py-2 mt-3" onClick={()=>exportToCSV(targetMonth+'_'+user.name+'_薪資快照',[['欄位','值'],...Object.entries(slip).map(([k,v])=>[k,typeof v==='object'?JSON.stringify(v):v])])}>匯出鎖定快照</button></details></>:<p className="text-amber-700">此舊月份沒有已發布快照，保留原始結算欄位，不使用新制度重新計算。<pre className="text-xs whitespace-pre-wrap">{JSON.stringify(record,null,2)}</pre></p>}</div>;
+
+                }
+
                 const summary = getPayrollSummary(user, record, targetMonth);
 
                 const isHistoryExpanded = expandedHistoryIds.includes(user.uid);
@@ -7274,11 +7330,15 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
                                     <label className="block text-xs font-black text-indigo-800 mb-1">基本薪資</label>
 
-                                    <input type="number" min="0" placeholder="例如：29500" className="w-full bg-white border border-indigo-200 rounded-lg px-3 py-2 font-black text-indigo-700 focus:outline-none focus:border-indigo-500" value={record.baseSalary ?? user.baseSalary ?? (Number(user.salaryAmount || 0) > 3000 ? Number(user.salaryAmount) - 3000 : user.salaryAmount) ?? ''} onChange={event => updatePayroll(user.uid, 'baseSalary', event.target.value)} disabled={payrollStatus === 'locked'} />
+                                    <input type="number" min="0" placeholder="例如：29500" className="w-full bg-white border border-indigo-200 rounded-lg px-3 py-2 font-black text-indigo-700 focus:outline-none focus:border-indigo-500" value={record.baseSalary ?? summary.salaryStructure.baseSalary ?? ''} onChange={event => updatePayroll(user.uid, 'baseSalary', event.target.value)} disabled={payrollStatus === 'locked'} />
 
                                     <label className="block text-xs font-black text-emerald-800 mt-2 mb-1">全勤獎金</label>
 
-                                    <input type="number" min="0" placeholder="例如：3000" className="w-full bg-white border border-emerald-200 rounded-lg px-3 py-2 font-black text-emerald-700 focus:outline-none focus:border-emerald-500" value={record.attendanceBonus ?? user.attendanceBonus ?? (Number(user.salaryAmount || 0) > 3000 ? 3000 : '')} onChange={event => updatePayroll(user.uid, 'attendanceBonus', event.target.value)} disabled={payrollStatus === 'locked'} />
+                                    <input type="number" min="0" placeholder="例如：3000" className="w-full bg-white border border-emerald-200 rounded-lg px-3 py-2 font-black text-emerald-700 focus:outline-none focus:border-emerald-500" value={record.attendanceBonus ?? summary.salaryStructure.attendanceBonus ?? ''} onChange={event => updatePayroll(user.uid, 'attendanceBonus', event.target.value)} disabled={payrollStatus === 'locked'} />
+
+                                    <div className="text-xs font-bold mt-2">本月全勤實發：{formatMoney(summary.attendanceBonus)}（依當月資格、不追回）</div>
+
+                                    {PAY_COMPONENTS.map(([k,label])=><label key={k} className="block text-xs font-bold mt-2">{label}<input type="number" min="0" className="w-full border rounded p-2" value={record[k]??summary.components[k]??''} onChange={e=>updatePayroll(user.uid,k,e.target.value)} disabled={payrollStatus==='locked'}/></label>)}
 
                                     <div className="text-[11px] text-indigo-600 mt-2">扣薪結算基數：{formatMoney(summary.settlementBase)}｜每小時：{formatHourlyRate(summary.hourlyRate)} / hr</div>
 
@@ -7394,7 +7454,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
                                             <div className="flex justify-between text-xs font-bold text-emerald-800"><span>特休：{summary.leaveSummary.annualHours} hr</span><span className="text-emerald-700">扣薪 $0</span></div>
 
-                                            <div className="text-[10px] text-emerald-700 mt-1">本月特休 {summary.leaveSummary.annualHours} hr｜年度已用 {summary.annualUsedYearHours} hr｜剩餘 {summary.annualRemainingHours} hr</div>
+                                            <div className="text-[10px] text-emerald-700 mt-1">本月特休 {summary.leaveSummary.annualHours} hr｜週年已用 {summary.annualUsedYearHours} hr｜剩餘 {summary.annualRemainingHours} hr｜{summary.annual?.start||"-"} ～ {summary.annual?.end||"-"}</div>
 
                                             {summary.leaveSummary.annualDetails.length > 0 && <div className="mt-2 space-y-1">{summary.leaveSummary.annualDetails.map(detail => <div key={`annual_${detail.date}_${detail.hours}`} className="text-[10px] text-gray-600 flex justify-between"><span>{detail.date}{detail.note ? ` (${detail.note})` : ''}</span><span>{detail.hours} hr / 不扣薪</span></div>)}</div>}
 
@@ -7458,7 +7518,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
                                             <label className="bg-purple-50 border border-purple-100 rounded-lg p-2"><span className="block font-bold text-purple-700 mb-1">三節獎金</span><input type="number" placeholder="0" className="w-full bg-white border rounded px-1 py-1" value={record.bonus_festival || ''} onChange={event => updatePayroll(user.uid, 'bonus_festival', event.target.value)} disabled={payrollStatus === 'locked'} /></label>
 
-                                            <label className="bg-yellow-50 border border-yellow-100 rounded-lg p-2"><span className="block font-bold text-yellow-700 mb-1">年終獎金</span><input type="number" placeholder="0" className="w-full bg-white border rounded px-1 py-1" value={record.bonus_year || ''} onChange={event => updatePayroll(user.uid, 'bonus_year', event.target.value)} disabled={payrollStatus === 'locked'} /></label>
+                                            <label className="bg-yellow-50 border border-yellow-100 rounded-lg p-2"><span className="block font-bold text-yellow-700 mb-1">舊制年終／歷史結算</span><input type="number" placeholder="0" className="w-full bg-white border rounded px-1 py-1" value={record.bonus_year || ''} onChange={event => updatePayroll(user.uid, 'bonus_year', event.target.value)} disabled={payrollStatus === 'locked'} /></label>
 
                                         </div>
 
@@ -7488,7 +7548,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
                                     <div className="font-black text-sm text-sky-800">薪資組成與支付方式</div>
 
-                                    <label className="block text-xs font-bold text-sky-700">固定津貼／其他固定收入<input type="number" placeholder="0" className="mt-1 w-full bg-white border rounded px-2 py-1.5" value={record.fixedAllowance ?? user.fixedAllowance ?? ''} onChange={event => updatePayroll(user.uid, 'fixedAllowance', event.target.value)} disabled={payrollStatus === 'locked'} /></label>
+                                    <label className="block text-xs font-bold text-sky-700">固定津貼／其他固定收入<input type="number" placeholder="0" className="mt-1 w-full bg-white border rounded px-2 py-1.5" value={record.fixedAllowance ?? summary.salaryStructure.fixedAllowance ?? ''} onChange={event => updatePayroll(user.uid, 'fixedAllowance', event.target.value)} disabled={payrollStatus === 'locked'} /></label>
 
                                     <div className="grid grid-cols-2 gap-2">
 
@@ -7526,7 +7586,11 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
                                             const historyRecord = payrollHistory?.[monthStr]?.[user.uid] || {};
 
-                                            const historySummary = getPayrollSummary(user, historyRecord, monthStr);
+                                            const historyEntry=payrollHistory[monthStr]||{};
+
+                                            const historySummary=historyEntry.__locked?null:getPayrollSummary(user,historyRecord,monthStr);
+
+                                            if(historyEntry.__locked){const slip=historyEntry.__slips?.[user.uid];return <tr key={monthStr}><td className='p-2 font-bold'>{monthStr}</td><td colSpan={7} className='p-2'>{slip?'已鎖定｜應實發 '+formatMoney(slip.netPay):'已鎖定（無發布快照，保留原紀錄）'}</td></tr>;}
 
                                             const hasRecord = Object.keys(historyRecord).length > 0 || historySummary.leaveSummary.sickHours > 0 || historySummary.leaveSummary.personalHours > 0;
 
@@ -7798,7 +7862,7 @@ const SettingsView = ({ users = {}, currentUserInfo, inventoryItems = [], shiftT
 
   const userList = Object.values(users || {});
 
-  const pendingUsersCount = userList.filter(u => !u?.isResigned && (!(u?.baseSalary || u?.salaryAmount) || !u?.contractStart)).length;
+  const pendingUsersCount = userList.filter(u => !hasExited(u) && (!(u?.baseSalary || u?.salaryAmount) || !u?.contractStart)).length;
 
  
 
@@ -7810,15 +7874,55 @@ const SettingsView = ({ users = {}, currentUserInfo, inventoryItems = [], shiftT
 
       }
 
+      if(!isSuperAdmin) return alert('僅管理員可調整員工資料。');
+
+      if(formData.resignationDate && formData.resignationDate<formData.startDate) return alert('離職日不得早於到職日。');
+
+      if(editingId===currentUserInfo.uid && (formData.isResigned || formData.resignationDate))return alert('不可停用自己的管理帳號。');
+
+      const prior=users[editingId]||{};
+
+      const effectiveFrom=formData.salaryEffectiveFrom||taipeiToday().slice(0,7)+'-01';
+
+      if(!/^\d{4}-\d{2}-01$/.test(effectiveFrom))return alert('薪資生效日請設定為月份第一日。');
+
+      const fields=['baseSalary','attendanceBonus','fixedAllowance',...PAY_COMPONENTS.map(([k])=>k)];
+
+      const old=salaryForMonth(prior,effectiveFrom.slice(0,7));
+
+      const newSalary=Object.fromEntries(fields.map(k=>[k,amountOf(formData[k]??old[k])]));
+
+      if(fields.some(k=>newSalary[k]<0))return alert('薪資項目不可為負數。');
+
+      const changed=fields.some(k=>newSalary[k]!==amountOf(old[k]));
+
+      let salaryHistory=[...(prior.salaryHistory||[])];
+
+      if(changed){
+
+          if(await lockedMonth(db,appId,effectiveFrom.slice(0,7)))return alert('生效月份已鎖定。');
+
+          if(!salaryHistory.some(x=>x.effectiveFrom==='0001-01-01'))salaryHistory.unshift({id:'legacy-baseline',effectiveFrom:'0001-01-01',...Object.fromEntries(fields.map(k=>[k,amountOf(salaryForMonth(prior,'0001-01')[k])]))});
+
+          salaryHistory.push({...newSalary,id:String(Date.now()),effectiveFrom,createdAt:Date.now()});
+
+      }
+
       const updatedData = {
 
-          ...formData,
+          ...formData,...newSalary,salaryHistory,salaryAmount:salaryCore(newSalary),
 
-          isAdmin: ['boss', 'supervisor'].includes(formData.role),
+          isResigned:formData.resignationDate ? formData.resignationDate<taipeiToday() : !!formData.isResigned,
+
+          isAdmin: formData.role==='boss' || formData.email===ADMIN_EMAIL,
+
+          isManager:formData.role==='supervisor',
 
           workLocation: formData.workLocation || storeConfig?.name || storeConfig?.address || '台中東山店',
 
           contractScheme: formData.contractScheme || resolveContractScheme(formData),
+
+          salaryHistory,
 
       };
 
@@ -8436,7 +8540,7 @@ const SettingsView = ({ users = {}, currentUserInfo, inventoryItems = [], shiftT
 
             {userList
 
-              .filter(u => showResigned ? true : !u?.isResigned)
+              .filter(u => showResigned ? true : !hasExited(u))
 
               .sort((a, b) => (a?.isResigned === b?.isResigned ? 0 : a?.isResigned ? 1 : -1))
 
@@ -8498,6 +8602,18 @@ const SettingsView = ({ users = {}, currentUserInfo, inventoryItems = [], shiftT
 
                         </div>
 
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+
+                            {PAY_COMPONENTS.map(([k,label])=><label key={k} className="text-xs font-bold text-gray-600">{label}<input type="number" min="0" value={formData[k]??''} onChange={e=>setFormData({...formData,[k]:Number(e.target.value)})} className="w-full bg-white border rounded p-3"/></label>)}
+
+                            <label className="text-xs font-bold">薪資生效月份<input type="month" value={(formData.salaryEffectiveFrom||taipeiToday()).slice(0,7)} onChange={e=>setFormData({...formData,salaryEffectiveFrom:e.target.value+'-01'})} className="w-full bg-white border rounded p-3"/></label>
+
+                            <label className="text-xs font-bold">最後在職日（次日起停止使用）<input type="date" value={formData.resignationDate||''} onChange={e=>setFormData({...formData,resignationDate:e.target.value,isResigned:false})} className="w-full bg-white border rounded p-3"/></label>
+
+                            <label className="flex gap-2 items-center text-sm"><input type="checkbox" checked={!!formData.isResigned&&!formData.resignationDate} onChange={e=>setFormData({...formData,isResigned:e.target.checked,resignationDate:''})}/>立即標記已離職</label>
+
+                        </div>
+
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
 
                             <div className="space-y-1"><label className="text-[10px] font-black text-indigo-400 ml-2">合約起點</label><input type="date" value={formData.contractStart || ''} onChange={e=>setFormData({...formData, contractStart:e.target.value})} className="w-full bg-indigo-50/30 border-2 border-indigo-100 p-4 rounded-2xl text-sm font-bold shadow-sm" /></div>
@@ -8532,7 +8648,7 @@ const SettingsView = ({ users = {}, currentUserInfo, inventoryItems = [], shiftT
 
                                 <div className="font-black text-gray-800 text-lg flex items-center gap-2 flex-wrap">
 
-                                  {u?.name}
+                                  {u?.name}{hasExited(u)?'（已離職）':u.resignationDate?`（預計 ${u.resignationDate} 離職）`:''}
 
                                   <span className={`text-[9px] px-2 py-1 rounded-lg font-black ${currentRole?.color || 'bg-gray-100 text-gray-400'}`}>
 
@@ -8544,7 +8660,7 @@ const SettingsView = ({ users = {}, currentUserInfo, inventoryItems = [], shiftT
 
                                 <div className="text-[10px] text-gray-400 font-bold uppercase mt-1 tracking-widest">
 
-                                  {u?.contractStart ? `${resolveContractScheme(u)}版｜合約期間: ${u.contractStart} ~ ${u.contractEnd || '長期'}` : `⚠️ ${resolveContractScheme(u)}版｜合約日期未設定`}
+                                  {u?.contractStart ? `合約期間: ${u.contractStart} ~ ${u.contractEnd || '長期'}` : `⚠️ 合約日期未設定`}
 
                                 </div>
 
@@ -8552,7 +8668,7 @@ const SettingsView = ({ users = {}, currentUserInfo, inventoryItems = [], shiftT
 
                         </div>
 
-                        <button onClick={()=>{setEditingId(u.uid); setFormData(u)}} className="bg-white border-2 border-gray-50 px-6 py-3 rounded-2xl text-xs font-black text-gray-600 hover:bg-indigo-600 hover:text-white transition-all shrink-0">
+                        <button onClick={()=>{setEditingId(u.uid); setFormData({...u,...Object.fromEntries(['baseSalary','attendanceBonus','fixedAllowance',...PAY_COMPONENTS.map(([k])=>k)].map(k=>[k,amountOf(salaryForMonth(u,taipeiToday().slice(0,7))[k])])),salaryEffectiveFrom:taipeiToday().slice(0,7)+'-01'})}} className="bg-white border-2 border-gray-50 px-6 py-3 rounded-2xl text-xs font-black text-gray-600 hover:bg-indigo-600 hover:text-white transition-all shrink-0">
 
                             編輯身分
 
@@ -9048,6 +9164,10 @@ function App() {
 
     const [currentDate, setCurrentDate] = useState(new Date());
 
+    const [,setDateTick]=useState(0);
+
+    useEffect(()=>{const t=setInterval(()=>setDateTick(x=>x+1),60000);return ()=>clearInterval(t);},[]);
+
     const currentPayrollMonth = `${currentDate.getFullYear()}-${String(currentDate.getMonth() + 1).padStart(2, '0')}`;
 
     const [showVersionNotice, setShowVersionNotice] = useState(false);
@@ -9120,6 +9240,8 @@ function App() {
 
             if (u) {
 
+                setCurrentUserInfo(null);
+
                 setUser(u);
 
                 const userDoc = await getDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', u.uid));
@@ -9146,7 +9268,7 @@ function App() {
 
     useEffect(() => {
 
-        if (!user) return;
+        if (!user || !currentUserInfo || hasExited(currentUserInfo)) return;
 
         // 登入、重新連線或切換帳號時，先將月曆資料標記為未完成。
 
@@ -9154,11 +9276,15 @@ function App() {
 
         setDbData(prev => ({ ...prev, usersLoaded: false, shiftsLoaded: false }));
 
-        const unsubUsers = onSnapshot(collection(db, 'artifacts', appId, 'public', 'data', 'users'), (snap) => { const map = {}; snap.forEach(d => map[d.id] = d.data()); setDbData(prev => ({ ...prev, users: map, usersLoaded: true })); });
+        const unsubUsers = onSnapshot(collection(db, 'artifacts', appId, 'public', 'data', 'users'), (snap) => { const map = {}; snap.forEach(d => map[d.id] = d.data()); if(map[user.uid]) setCurrentUserInfo(map[user.uid]); setDbData(prev => ({ ...prev, users: map, usersLoaded: true })); });
 
         const unsubShifts = onSnapshot(collection(db, 'artifacts', appId, 'public', 'data', 'shifts'), (snap) => { const map = {}; snap.forEach(d => map[d.id] = d.data()); setDbData(prev => ({ ...prev, shifts: map, shiftsLoaded: true })); });
 
-        const unsubSigs = onSnapshot(collection(db, 'artifacts', appId, 'public', 'data', 'signatures'), (snap) => { const list = []; snap.forEach(d => list.push({ id: d.id, ...d.data() })); setDbData(prev => ({ ...prev, signatures: list })); });
+        const signaturesRef=collection(db,'artifacts',appId,'public','data','signatures');
+
+        const adminCanReadAll=currentUserInfo.isAdmin===true&&currentUserInfo.role!=='supervisor';
+
+        const unsubSigs = onSnapshot(adminCanReadAll?signaturesRef:query(signaturesRef,where('uid','==',user.uid)), (snap) => { const list = []; snap.forEach(d => list.push({ id: d.id, ...d.data() })); setDbData(prev => ({ ...prev, signatures: list })); });
 
         const unsubReqs = onSnapshot(collection(db, 'artifacts', appId, 'public', 'data', 'requests'), (snap) => { const list = []; snap.forEach(d => list.push({ id: d.id, ...d.data() })); setDbData(prev => ({ ...prev, requests: list })); });
 
@@ -9194,13 +9320,13 @@ function App() {
 
         return () => { unsubUsers(); unsubShifts(); unsubSigs(); unsubReqs(); unsubEvents(); unsubGas(); unsubLoc(); unsubInv(); unsubShiftCfg(); unsubHolidayCfg(); };
 
-    }, [user]);
+    }, [user, currentUserInfo?.uid, currentUserInfo?.role,currentUserInfo?.isAdmin, hasExited(currentUserInfo)]);
 
  
 
     useEffect(() => {
 
-        if (!user) return;
+        if (!user || !currentUserInfo || hasExited(currentUserInfo)) return;
 
         const unsubPayroll = onSnapshot(doc(db, 'artifacts', appId, 'public', 'data', 'payrolls', currentPayrollMonth), (snap) => {
 
@@ -9210,7 +9336,7 @@ function App() {
 
         return () => unsubPayroll();
 
-    }, [user, currentPayrollMonth]);
+    }, [user, currentPayrollMonth, hasExited(currentUserInfo)]);
 
  
 
@@ -9246,7 +9372,7 @@ useEffect(() => {
 
         }
 
-        setShowVersionNotice(CURRENT_VERSION === 'V14.0.0-alpha11.16.6.7' ? false : !hasSeenCurrentVersion);
+        setShowVersionNotice(false);
 
     } catch (err) {
 
@@ -9266,7 +9392,7 @@ useEffect(() => {
 
         const memberLineIds = [...new Set(Object.values(dbData.users || {})
 
-            .filter(u => !u.isResigned && u.lineUserId)
+            .filter(u => !hasExited(u) && u.lineUserId)
 
             .map(u => u.lineUserId)
 
@@ -9364,13 +9490,13 @@ useEffect(() => {
 
     const safeInventoryItems = Array.isArray(dbData?.inventoryItems) ? dbData.inventoryItems : DEFAULT_INVENTORY_ITEMS;
 
-    const isSuperAdmin = currentUserInfo?.isAdmin === true;
+    const isSuperAdmin = currentUserInfo?.isAdmin === true && currentUserInfo?.role !== 'supervisor';
 
     const canApproveLeaveRequests = currentUserInfo?.role === 'boss' || currentUserInfo?.role === 'supervisor' || currentUserInfo?.isAdmin === true || currentUserInfo?.isManager === true;
 
     const currentContractScheme = resolveContractScheme(currentUserInfo || user || {});
 
-    const hasSignedContract = safeSignatures.some(s => s.uid === user?.uid && s.formType === 'contract' && (currentContractScheme === 'A' ? s.customData?.contractScheme !== 'B' : s.customData?.contractScheme === 'B'));
+    const hasSignedContract = safeSignatures.some(s => s.uid === user?.uid && s.formType === 'contract');
 
     const isLocked = !isSuperAdmin && !hasSignedContract;
 
@@ -9378,7 +9504,7 @@ useEffect(() => {
 
 // 🟢 請貼在這裡 (handleRequest 的上方)
 
-const needsSetupCount = Object.values(safeUsers).filter(u => !u.isResigned && (!(u.baseSalary || u.salaryAmount) || !u.contractStart)).length;
+const needsSetupCount = Object.values(safeUsers).filter(u => !hasExited(u) && (!(u.baseSalary || u.salaryAmount) || !u.contractStart)).length;
 
     const handleRequest = async (req, action) => {
 
@@ -9728,6 +9854,10 @@ ${fromName} ⇄ ${toName}
 
                 const leaveHours = req.leaveType === 'annual' ? normalizeCustomLeaveHours(req.hours, defaultLeaveHours) : (Number(req.hours) > 0 ? Number(req.hours) : resolveLeaveHours(baseAssign, DEFAULT_SHIFT_TYPES));
 
+                if (await lockedMonth(db,appId,req.date.slice(0,7))) return alert("本月薪資已鎖定。");
+
+                if(req.leaveType==="annual" && leaveHours>annualAccount(targetUser,dbData.shifts,req.date,safeShiftTypes,req.date).remaining) return alert("該週年特休額度不足，請核對遞延或修改假單。");
+
                 const requestedUseComp = req.useComp === true;
 
                 const requestReason = String(req.reason || req.note || '未填寫理由').trim() || '未填寫理由';
@@ -9758,7 +9888,7 @@ ${fromName} ⇄ ${toName}
 
                 if (finalUseComp) {
 
-                    const compAtLeaveDate = getCompBalanceBeforeDate({ shifts, uid:req.uid, leaveDate:req.date, shiftTypes:DEFAULT_SHIFT_TYPES });
+                    const compAtLeaveDate = getCompBalanceBeforeDate({ shifts:dbData.shifts, uid:req.uid, leaveDate:req.date, shiftTypes:DEFAULT_SHIFT_TYPES });
 
                     if (compAtLeaveDate.balance < leaveHours) return alert(`⚠️ 此假單不可使用補休抵扣。\n\n請假日期：${req.date}\n請假時數：${leaveHours} hr\n截至請假日前已取得且尚未使用的補休：${compAtLeaveDate.balance} hr\n\n請假日之後才產生的加班／補休不得回溯抵扣較早的病假或事假。`);
 
@@ -10052,7 +10182,7 @@ ${fromName} ⇄ ${toName}
 
             case 'dashboard': return <DashboardView dbData={{ ...dbData, users: safeUsers, requests: safeRequests }} currentDate={currentDate} setView={setView} isSuperAdmin={isSuperAdmin} />;
 
-            case 'calendar': return <CalendarView currentDate={currentDate} setCurrentDate={setCurrentDate} dbData={{ ...dbData, leaves: DEFAULT_LEAVE_TYPES, shiftsDef: safeShiftTypes, shiftTypes: safeShiftTypes, users: safeUsers, requests: safeRequests, signatures: safeSignatures, inventoryItems: safeInventoryItems }} currentUserInfo={currentUserInfo} db={db} appId={appId} isSuperAdmin={isSuperAdmin} isPrivileged={isSuperAdmin} isReadOnly={false} />;
+            case 'calendar': return <CalendarView currentDate={currentDate} setCurrentDate={setCurrentDate} dbData={{ ...dbData, leaves: DEFAULT_LEAVE_TYPES, shiftsDef: safeShiftTypes, shiftTypes: safeShiftTypes, users: safeUsers, requests: safeRequests, signatures: safeSignatures, inventoryItems: safeInventoryItems }} currentUserInfo={currentUserInfo} db={db} appId={appId} isSuperAdmin={isSuperAdmin} isPrivileged={canApproveLeaveRequests} isReadOnly={false} />;
 
             case 'clock': return <ClockView currentUser={user} currentUserInfo={currentUserInfo} storeConfig={dbData.storeLocation} db={db} appId={appId} />;
 
@@ -10062,7 +10192,7 @@ ${fromName} ⇄ ${toName}
 
             case 'salary': return <SalaryView users={safeUsers} shifts={dbData.shifts} shiftTypes={safeShiftTypes} currentDate={currentDate} leaveTypes={DEFAULT_LEAVE_TYPES} currentUserInfo={currentUserInfo} isPrivileged={isSuperAdmin} gasReceipts={dbData.gasReceipts} db={db} appId={appId} />;
 
-            case 'payroll': return <PayrollView users={Object.values(safeUsers)} currentDate={currentDate} db={db} appId={appId} gasReceipts={dbData.gasReceipts} shifts={dbData.shifts} shiftTypes={safeShiftTypes} currentUserInfo={currentUserInfo} isSuperAdmin={isSuperAdmin} />;
+            case 'payroll': if(!isSuperAdmin)return <div className="p-6">僅管理員可進入薪資結算。</div>; return <PayrollView users={Object.values(safeUsers)} currentDate={currentDate} db={db} appId={appId} gasReceipts={dbData.gasReceipts} shifts={dbData.shifts} shiftTypes={safeShiftTypes} currentUserInfo={currentUserInfo} isSuperAdmin={isSuperAdmin} signatures={safeSignatures} />;
 
             case 'payslips': return <EmployeePayslipView db={db} appId={appId} currentUserInfo={currentUserInfo} />;
 
@@ -10323,6 +10453,8 @@ ${fromName} ⇄ ${toName}
     if (loading) return <div className="h-screen flex items-center justify-center font-black text-indigo-600 animate-pulse tracking-tighter">SYNCHRONIZING...</div>;
 
     if (user && !currentUserInfo) return <div className="h-screen flex items-center justify-center font-black text-indigo-600 animate-pulse tracking-tighter">LOADING PROFILE...</div>;
+
+    if(user && hasExited(currentUserInfo)) return <div className="min-h-screen flex flex-col items-center justify-center gap-4 p-6 text-center"><h2 className="font-bold text-xl">此帳號已離職，停止使用班表系統</h2><p>請向店方索取歷史契約與薪資紀錄。</p><button className="bg-indigo-600 text-white rounded px-4 py-2" onClick={()=>signOut(auth)}>登出</button></div>;
 
     // 🟠 1. TEATOP 台中東山店：最終純淨版大門 (已移除 T 與小字，修復點擊)
 
