@@ -22,7 +22,7 @@ import {
 
 } from 'lucide-react';
 
-const CURRENT_VERSION = "V14.0.0-alpha11.16.6.9";
+const CURRENT_VERSION = "V14.0.0-alpha11.16.6.10";
 
 const CURRENT_RELEASE_NOTES = ['細微更新與系統整理。'];
 
@@ -6242,7 +6242,7 @@ const calc = (uid) => {
 
 // 👤 員工薪資單：僅顯示已完成結算並鎖定後，由系統發布給登入本人之薪資快照
 
-// 11.16.6.9: 台灣受僱者一般保費；個別申報、月中異動及特殊身分須依帳單覆核。
+// 11.16.6.10: 員工自付額簡化，固定帳單金額優先，級距試算可選，不逐月強制覆核。
 
 // 官方資料：勞保 https://www.bli.gov.tw/0110324.html；勞退 https://www.bli.gov.tw/Files/26719
 
@@ -6272,7 +6272,7 @@ const statutoryDefaults = year => {
 
         healthGrades:[...floor,...INS_COMMON,...INS_HIGH_HEALTH],healthVerified:!newer,
 
-        sourceNote:newer?'勞保局116年公告、勞退116年表；健保116年尚未取得正式表，以115年費率與預估級距暫列，須核對':'115年官方級距及費率；實際帳單仍須覆核',updatedAt:0};
+        sourceNote:newer?'勞保局116年公告、勞退116年表；健保署115/12/21更新116年受僱者保費表（草案）':'115年官方級距及費率；實際帳單仍須覆核',updatedAt:0};
 
 };
 
@@ -6296,59 +6296,73 @@ const INS_COMPANY_ITEMS = [['employerLabor','雇主勞保'],['employerEmployment
 
 const insuranceDraft = {laborOn:true,employmentOn:true,healthOn:true,pensionOn:true,disasterOn:true,laborBase:'',healthBase:'',pensionBase:'',disasterBase:'',dependents:0,selfRate:0,employerPensionRate:6,disasterRate:'',note:''};
 
+// 設定月份生效；月結可單獨覆寫實際繳款單，不影響下個月。
+
+const INS_REGULAR_ITEMS=INS_EMP_ITEMS.slice(0,4);
+
+const defaultInsuranceDays=(user,month)=>{
+
+    const first=month+'-01',last=monthEnd(month),hire=hireDateOf(user),exit=user.resignationDate||'';
+
+    if((hire&&hire>last)||(exit&&exit<first))return 0;
+
+    const start=hire&&hire>first?Math.min(30,Number(hire.slice(-2))):1;
+
+    const end=exit&&exit<last?Math.min(30,Number(exit.slice(-2))):30;
+
+    return Math.max(0,end-start+1);
+
+};
+
 const insuranceMonth = (user,record,month,history,rates) => {
 
     const first=month+'-01',last=monthEnd(month),profile=insuranceAt(history,last),startProfile=insuranceAt(history,first);
 
-    const issues=[], auto={}, applied={}, overrides=record.insuranceOverrides||{};
+    const auto={},applied={},overrides=record.insuranceOverrides||{};
 
     const historical=month<'2026-12'&&!profile&&!Object.keys(overrides).length;
 
-    const active=!!profile&&!historical;
+    const partial=defaultInsuranceDays(user,month)!==30;
 
-    const partial=(hireDateOf(user)>first&&hireDateOf(user)<=last)||(!!user.resignationDate&&user.resignationDate>=first&&user.resignationDate<last);
-
-    const changed=!!profile&&profile!==startProfile;
+    const changed=!!profile&&profile!==startProfile&&!!startProfile;
 
     const validDays=v=>hasInput(v)&&Number.isInteger(Number(v))&&Number(v)<=30;
 
-    if(!historical&&(['laborDays','pensionDays'].some(k=>record[k]!==undefined&&record[k]!==''&&!validDays(record[k]))))issues.push('計費天數須為0至30的整數');
+    const ld=validDays(record.laborDays)?Number(record.laborDays):defaultInsuranceDays(user,month);
 
-    const ld=validDays(record.laborDays)?Number(record.laborDays):30, pd=validDays(record.pensionDays)?Number(record.pensionDays):30;
+    const pd=validDays(record.pensionDays)?Number(record.pensionDays):defaultInsuranceDays(user,month);
 
-    const nh=record.healthCharged!=='no';
+    const nh=record.healthCharged==='yes'||(record.healthCharged!=='no'&&!(user.resignationDate&&user.resignationDate<last));
 
     const compute=(k,amount)=>{auto[k]=wholeMoney(amount);applied[k]=hasInput(overrides[k])?wholeMoney(overrides[k]):auto[k];};
 
-    const manual=(keys)=>keys.every(k=>hasInput(overrides[k]));
+    const rate=k=>Number(rates?.[k]||0)/100;
 
-    const rate=(k)=>Number(rates?.[k]||0)/100;
+    const fixed=profile?.employeeDeductionMode==='fixed';
 
-    if(!historical&&!profile)issues.push('尚未建立該月份投保設定');
+    const p=profile||{};
 
-    if(!historical&&!rates)issues.push('尚未設定該年度費率');
+    // 既有一般全時級距歷程：2027 年舊最低級距依公告調至當年最低級距。
 
-    if(active&&rates){
+    const base=(k,list)=>{
 
-        const p=profile;
+        const v=Number(p[k])||0;
 
-        const bases=[['laborBase','laborGrades',['labor','employment','employerLabor','employerEmployment'],p.laborOn||p.employmentOn],['healthBase','healthGrades',['health','employerHealth'],p.healthOn],['pensionBase','pensionGrades',['pension','employerPension'],p.pensionOn],['disasterBase','disasterGrades',['employerDisaster'],p.disasterOn]];
+        const min=rates?.[list]?.[0]||0;
 
-        for(const [field,list,keys,on] of bases) if(on&&(!hasInput(p[field])||!rates[list]?.includes(Number(p[field])))&&!manual(keys))issues.push('投保金額需符合當年度級距：'+INS_PROFILE_FIELDS.find(x=>x[0]===field)[1]);
+        return month>='2027-01'&&p.effectiveFrom<'2027-01-01'&&[29500,30300].includes(v)&&min>v?min:v;
 
-        if(p.healthOn&&!rates.healthVerified&&!manual(['health','employerHealth']))issues.push('健保年度正式資料尚待覆核；請確認年度表或輸入實際帳單金額');
+    };
 
-        if(p.disasterOn&&!hasInput(p.disasterRate)&&!manual(['employerDisaster']))issues.push('請輸入單位職災費率或實際雇主職災金額');
+    const l=base('laborBase','laborGrades'),h=base('healthBase','healthGrades'),pen=Number(p.pensionBase)||0;
 
-        if((partial||changed)&&!validDays(record.laborDays)&&(p.laborOn||p.employmentOn||p.disasterOn)&&!manual(['labor','employment','employerLabor','employerEmployment','employerDisaster']))issues.push('非全月／月中異動：請確認勞保、就保、職災計費天數或帳單');
+    const pensionBase=month>='2027-01'&&p.effectiveFrom<'2027-01-01'&&[29500,30300].includes(pen)&&p.laborOn&&l===30900?30900:pen;
 
-        if((partial||changed)&&p.pensionOn&&!validDays(record.pensionDays)&&!manual(['pension','employerPension']))issues.push('非全月／月中異動：請確認勞退提繳天數或帳單');
+    if(fixed){
 
-        if((partial||changed)&&p.healthOn&&!['yes','no'].includes(record.healthCharged)&&!manual(['health','employerHealth']))issues.push('非全月／月中異動：請確認本單位是否負擔當月健保');
+        for(const [k] of INS_REGULAR_ITEMS)compute(k,p.monthlyAmounts?.[k]||0);
 
-        if(changed&&startProfile&& !manual([...INS_EMP_ITEMS.slice(0,4),...INS_COMPANY_ITEMS].map(x=>x[0])))issues.push('月中投保資料有變更，請依各段實際帳單覆寫全部基本保費／勞退');
-
-        const l=Number(p.laborBase)||0,h=Number(p.healthBase)||0,pen=Number(p.pensionBase)||0,d=Number(p.disasterBase)||0;
+    }else{
 
         compute('labor',p.laborOn?l*rate('laborRate')*.2*ld/30:0);
 
@@ -6356,249 +6370,175 @@ const insuranceMonth = (user,record,month,history,rates) => {
 
         compute('health',p.healthOn&&nh?wholeMoney(h*rate('healthRate')*.3)*(1+Math.min(3,Math.max(0,Math.floor(Number(p.dependents)||0)))):0);
 
-        compute('pension',p.pensionOn?pen*(Math.min(6,Math.max(0,Number(p.selfRate)||0))/100)*pd/30:0);
+        compute('pension',p.pensionOn?pensionBase*(Math.min(6,Math.max(0,Number(p.selfRate)||0))/100)*pd/30:0);
 
-        compute('employerLabor',p.laborOn?l*rate('laborRate')*.7*ld/30:0);
+    }
 
-        compute('employerEmployment',p.employmentOn?l*rate('employmentRate')*.7*ld/30:0);
+    // 既有雇主覆寫保留於舊資料；新版不再估算或要求輸入雇主成本。
 
-        compute('employerHealth',p.healthOn&&nh?h*rate('healthRate')*.6*(1+Number(rates.averageDependents))*1:0);
-
-        compute('employerPension',p.pensionOn?pen*(Number(p.employerPensionRate||6)/100)*pd/30:0);
-
-        compute('employerDisaster',p.disasterOn?d*(Number(p.disasterRate)||0)/100*ld/30:0);
-
-    } else for(const [k] of [...INS_EMP_ITEMS.slice(0,4),...INS_COMPANY_ITEMS])compute(k,0);
-
-    // 補充保費依實際給付時點、應計費所得核定後輸入基礎，非全部獎金自動推定；
-
-    // 所得稅依扣繳身分／申報資料輸入實際扣繳額，不用基本薪資猜測。
+    for(const [k] of INS_COMPANY_ITEMS)compute(k,0);
 
     compute('supplement',Number(record.supplementBase||0)*rate('supplementRate'));
 
     compute('tax',0);
 
-    if(!historical&&Number(record.manualDeduction||0)>0&&!String(record.manualDeductionReason||'').trim())issues.push('其他扣款須填原因，並確認未與法定扣項重複');
+    const employeeTotal=INS_EMP_ITEMS.reduce((n,[k])=>n+applied[k],0);
 
-    if(!historical&&!hasInput(record.supplementBase)&&!hasInput(overrides.supplement))issues.push('請確認個人補充保費計費所得（無則填0）');
+    const employerTotal=INS_COMPANY_ITEMS.reduce((n,[k])=>n+applied[k],0);
 
-    if(!historical&&!hasInput(overrides.tax))issues.push('請確認所得稅扣繳額（無則填0）');
+    const hasMonthlyOverride=INS_EMP_ITEMS.some(([k])=>hasInput(overrides[k]));
 
-    if(!historical&&Object.keys(overrides).some(k=>k!=='tax'&&hasInput(overrides[k]))&&!String(record.insuranceOverrideReason||'').trim())issues.push('帳單覆寫須填原因');
-
-    const employeeTotal=INS_EMP_ITEMS.reduce((s,[k])=>s+applied[k],0), employerTotal=INS_COMPANY_ITEMS.reduce((s,[k])=>s+applied[k],0);
-
-    const fingerprint=JSON.stringify([month,profile?.id||'',rates?.updatedAt||0,rates?.year||'',auto,applied,ld,pd,nh,record.supplementBase??'',record.insuranceOverrideReason||'',record.manualDeduction||0,record.manualDeductionReason||'']);
-
-    return {historical,profile,auto,applied,employeeTotal,employerTotal,issues,ld,pd,nh,changed,partial,fingerprint,reviewed:historical||(!issues.length&&record.insuranceReviewKey===fingerprint)};
+    return {historical,profile,auto,applied,employeeTotal,employerTotal,ld,pd,nh,changed,partial,fixed,hasMonthlyOverride};
 
 };
 
-const InsuranceProfileEditor = ({user,history=[],actor,db,appId,ratesByYear={}}) => {
+const InsuranceProfileEditor=({user,history=[],actor,db,appId,ratesByYear={},initialMonth=taipeiToday().slice(0,7),onPending})=>{
 
-    const [effective,setEffective]=useState(taipeiToday().slice(0,7)+'-01');
+    const [month,setMonth]=useState(initialMonth);
 
-    const [draft,setDraft]=useState(()=>({...insuranceDraft,...insuranceAt(history,taipeiToday().slice(0,7)+'-01')}));
+    const getDraft=m=>{
+
+        const old=insuranceAt(history,monthEnd(m));
+
+        return {...insuranceDraft,...old,employeeDeductionMode:old?(old.employeeDeductionMode||'grade'):'fixed',monthlyAmounts:{labor:0,employment:0,health:0,pension:0,...old?.monthlyAmounts}};
+
+    };
+
+    const [draft,setDraft]=useState(()=>getDraft(initialMonth));
 
     const [busy,setBusy]=useState(false);
 
-    const rates=statutoryRateFor(effective.slice(0,4),ratesByYear);
+    const [message,setMessage]=useState('');
 
-    const set=(key,value)=>setDraft(old=>({...old,[key]:value}));
+    const rates=statutoryRateFor(month.slice(0,4),ratesByYear);
 
-    const changeDate=date=>{setEffective(date);setDraft({...insuranceDraft,...insuranceAt(history,date)});};
+    const set=(key,value)=>{setDraft(old=>({...old,[key]:value}));setMessage('');};
 
-    const suggest=()=>{
-
-        if(!rates)return alert('請先設定該年度級距');
-
-        const structure=salaryForMonth(user,effective.slice(0,7));
-
-        const wage=salaryCore(structure);
-
-        if(wage<=0)return alert('請先儲存員工薪資設定。');
-
-        setDraft(old=>({...old,laborBase:gradeFor(wage,rates.laborGrades),healthBase:gradeFor(wage,rates.healthGrades),pensionBase:gradeFor(wage,rates.pensionGrades),disasterBase:gradeFor(wage,rates.disasterGrades)}));
-
-    };
+    const setAmount=(k,v)=>{setDraft(old=>({...old,monthlyAmounts:{...old.monthlyAmounts,[k]:v}}));setMessage('');};
 
     const save=async()=>{
 
         if(busy)return;
 
-        if(!/^\d{4}-\d{2}-\d{2}$/.test(effective)||!rates)return alert('請設定有效生效日及年度費率。');
+        if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)){setMessage('請選擇生效月份。');return;}
 
-        if(await lockedMonth(db,appId,effective.slice(0,7)))return alert('生效月份已鎖定，請勿追溯覆寫。');
+        const fixed=draft.employeeDeductionMode==='fixed';
 
-        const p=Object.fromEntries(INS_COVERAGE.map(([k])=>[k,!!draft[k]]));
+        if(fixed&&INS_REGULAR_ITEMS.some(([k])=>!hasInput(draft.monthlyAmounts[k]))){setMessage('請填寫非負金額；未扣款填 0。');return;}
 
-        for(const [k] of INS_PROFILE_FIELDS)p[k]=hasInput(draft[k])?Number(draft[k]):'';
+        if(!fixed){
 
-        const required=[['laborBase','laborGrades',p.laborOn||p.employmentOn],['healthBase','healthGrades',p.healthOn],['pensionBase','pensionGrades',p.pensionOn],['disasterBase','disasterGrades',p.disasterOn]];
+            const fields=[['laborBase','laborGrades',draft.laborOn||draft.employmentOn],['healthBase','healthGrades',draft.healthOn],['pensionBase','pensionGrades',draft.pensionOn&&Number(draft.selfRate)>0]];
 
-        for(const [k,list,on] of required)if(on&&!rates[list]?.includes(p[k]))return alert('請確認投保級距：'+INS_PROFILE_FIELDS.find(x=>x[0]===k)[1]);
-
-        if(!Number.isInteger(p.dependents)||p.dependents<0||!hasInput(p.selfRate)||p.selfRate>6||!hasInput(p.employerPensionRate)||(p.pensionOn&&(p.employerPensionRate<6||p.employerPensionRate>100))||(p.disasterOn&&(!hasInput(p.disasterRate)||p.disasterRate<=0||p.disasterRate>100)))return alert('請核對眷屬人數、勞退提繳比例及單位職災費率。');
-
-        if(INS_COVERAGE.some(([k])=>!p[k])&&!String(draft.note||'').trim())return alert('未投保的項目請註明適用身分與原因。');
-
-        const entry={...p,note:String(draft.note||''),effectiveFrom:effective,createdAt:Date.now(),id:String(Date.now()),by:actor?.name||'管理員'};
-
-        if(!window.confirm('確認以實際申報資料建立新投保歷程？不會變更已鎖定薪資。'))return;
-
-        setBusy(true);
-
-        try{
-
-            await setDoc(doc(db,'artifacts',appId,'public','data','insuranceProfiles',user.uid),{history:arrayUnion(entry)},{merge:true});
-
-            await writeAuditLog({db,appId,actor,action:'insurance_profile',targetType:'insurance',targetId:user.uid,detail:entry});
-
-            alert('已儲存投保異動紀錄。');
-
-        }catch(e){alert('儲存失敗：'+e.message);}finally{setBusy(false);}
-
-    };
-
-    return <details className="border rounded-xl p-3 bg-white space-y-3"><summary className="cursor-pointer font-bold text-indigo-700">個別投保設定／歷程（{history.length} 筆）</summary>
-
-        <div className="text-xs text-gray-500">請依勞健保實際申報資料填寫；試算級距依固定薪資建議，經常性工資、變動收入及特殊身分須另外核對。此區需獨立儲存。</div>
-
-        <label className="block text-xs font-bold">投保生效日<input type="date" className="block border rounded p-2" value={effective} onChange={e=>changeDate(e.target.value)}/></label>
-
-        <button className="border rounded p-2 text-xs text-indigo-700" onClick={suggest}>依薪資建議級距（非正式申報）</button>
-
-        {rates&&!rates.healthVerified&&<p className="text-xs text-amber-700">本年度健保表為待確認資料，正式結算前須核對。</p>}
-
-        <div className="flex flex-wrap gap-3">{INS_COVERAGE.map(([k,label])=><label key={k} className="text-sm"><input type="checkbox" checked={!!draft[k]} onChange={e=>set(k,e.target.checked)}/> {label}</label>)}</div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">{INS_PROFILE_FIELDS.map(([k,label])=>{
-
-            const list={laborBase:'laborGrades',healthBase:'healthGrades',pensionBase:'pensionGrades',disasterBase:'disasterGrades'}[k];
-
-            return <label key={k} className="text-xs font-bold">{label}{list?<select value={draft[k]??''} onChange={e=>set(k,e.target.value)} className="block w-full border rounded p-2"><option value="">請選擇</option>{draft[k]&&!rates?.[list]?.includes(Number(draft[k]))&&<option value={draft[k]}>{draft[k]}（待核對）</option>}{(rates?.[list]||[]).map(v=><option key={v} value={v}>{v.toLocaleString('zh-TW')}</option>)}</select>:<input type="number" min="0" step={k==='dependents'?1:'0.01'} max={k==='selfRate'?6:undefined} value={draft[k]??''} onChange={e=>set(k,e.target.value)} className="block w-full border rounded p-2"/>}</label>;
-
-        })}</div>
-
-        <label className="block text-xs font-bold">投保說明／未投保原因<input className="w-full border rounded p-2" value={draft.note||''} onChange={e=>set('note',e.target.value)}/></label>
-
-        <button disabled={busy} className="bg-indigo-600 text-white rounded p-2 text-sm" onClick={save}>儲存投保異動</button>
-
-        <div className="text-xs space-y-1 max-h-48 overflow-auto">{[...history].sort((a,b)=>b.effectiveFrom.localeCompare(a.effectiveFrom)||b.createdAt-a.createdAt).map(x=><div key={x.id} className="border-t pt-1">{x.effectiveFrom}｜勞 {x.laborOn?x.laborBase:'未投保'}｜就 {x.employmentOn?x.laborBase:'未投保'}｜健 {x.healthOn?x.healthBase:'未投保'}｜退休金 {x.pensionOn?x.pensionBase:'不適用'}｜自提 {x.selfRate}%｜眷屬 {x.dependents}｜{x.note}</div>)}</div>
-
-    </details>;
-
-};
-
-const InsuranceRateEditor = ({year,rates,actor,db,appId})=>{
-
-    const [draft,setDraft]=useState(()=>({...rates,year, ...Object.fromEntries(INS_GRADE_FIELDS.map(([k])=>[k,(rates?.[k]||[]).join(',')]))}));
-
-    const [busy,setBusy]=useState(false);
-
-    const set=(k,v)=>setDraft(old=>({...old,[k]:v}));
-
-    const save=async()=>{
-
-        if(busy)return;
-
-        const next={year,healthVerified:!!draft.healthVerified,sourceNote:String(draft.sourceNote||'').trim(),updatedAt:Date.now(),updatedBy:actor?.name||'管理員'};
-
-        for(const [k] of INS_RATE_FIELDS){if(!hasInput(draft[k])||Number(draft[k])>100)return alert('請核對費率／平均眷口數');next[k]=Number(draft[k]);}
-
-        for(const [k] of INS_GRADE_FIELDS){
-
-            const vals=String(draft[k]||'').split(/[\s,，]+/).filter(Boolean).map(Number);
-
-            if(!vals.length||vals.some((v,i)=>!Number.isInteger(v)||v<=0||(i>0&&v<=vals[i-1])))return alert('級距必須為遞增的正整數，以逗號分隔。');
-
-            next[k]=vals;
+            if(!rates||fields.some(([k,list,on])=>on&&!rates[list]?.includes(Number(draft[k])))||!Number.isInteger(Number(draft.dependents))||Number(draft.dependents)<0||!hasInput(draft.selfRate)||Number(draft.selfRate)>6){setMessage('請選擇實際投保級距、眷屬人數與自提比例。');return;}
 
         }
 
-        if(!next.sourceNote)return alert('請填寫官方資料來源及生效年度。');
+        const previous=insuranceAt(history,monthEnd(month));
 
-        if(next.healthVerified&&!window.confirm('已核對健保署正式公告／適用費率、級距及平均眷口數？'))return;
+        const entry={...(previous||{}),employeeDeductionMode:fixed?'fixed':'grade',
 
-        setBusy(true);
+            monthlyAmounts:Object.fromEntries(INS_REGULAR_ITEMS.map(([k])=>[k,wholeMoney(draft.monthlyAmounts[k])])),
+
+            ...Object.fromEntries(INS_COVERAGE.slice(0,4).map(([k])=>[k,!!draft[k]])),
+
+            ...Object.fromEntries(INS_PROFILE_FIELDS.slice(0,7).filter(([k])=>k!=='disasterBase'&&k!=='employerPensionRate').map(([k])=>[k,hasInput(draft[k])?Number(draft[k]):0])),
+
+            effectiveFrom:previous?.effectiveFrom?.startsWith(month)?previous.effectiveFrom:month+'-01',createdAt:Date.now(),id:String(Date.now()),by:actor?.name||'管理員'};
+
+        setBusy(true);setMessage('');onPending?.(1);
 
         try{
 
-            await setDoc(doc(db,'artifacts',appId,'public','data','settings','insuranceRates'),{years:{[year]:next}},{merge:true});
+            const payrollRef=doc(db,'artifacts',appId,'public','data','payrolls',month);
 
-            await writeAuditLog({db,appId,actor,action:'insurance_rate',targetType:'insuranceRates',targetId:year,detail:next});
+            const profileRef=doc(db,'artifacts',appId,'public','data','insuranceProfiles',user.uid);
 
-            alert('已儲存年度費率；既有鎖定快照不變。');
+            await runTransaction(db,async tx=>{
 
-        }catch(e){alert('儲存失敗：'+e.message);}finally{setBusy(false);}
+                const [payrollSnap,profileSnap]=await Promise.all([tx.get(payrollRef),tx.get(profileRef)]);
+
+                const old=payrollSnap.exists()?payrollSnap.data():{};
+
+                if(old.status==='locked')throw Error('此月份已鎖定，請選擇未鎖定月份。');
+
+                const latest=insuranceAt(profileSnap.exists()?(profileSnap.data().history||[]):[],monthEnd(month));
+
+                if(latest?.effectiveFrom?.startsWith(month)&&latest.effectiveFrom>entry.effectiveFrom)entry.effectiveFrom=latest.effectiveFrom;
+
+                tx.set(profileRef,{history:arrayUnion(entry)},{merge:true});
+
+                // 保留月結資料，若設定有變則當月回到未結算，避免鎖定未更新的金額。
+
+                tx.set(payrollRef,{status:'draft',updatedAt:Math.max(Date.now(),Number(old.updatedAt||0)+1)},{merge:true});
+
+            });
+
+            await writeAuditLog({db,appId,actor,action:'insurance_profile',targetType:'insurance',targetId:user.uid,detail:entry});
+
+            setMessage('已儲存，往後月份自動帶入。');
+
+        }catch(e){setMessage('儲存失敗：'+e.message);}finally{setBusy(false);onPending?.(-1);}
 
     };
 
-    return <details className="bg-white border rounded-xl p-4 space-y-2"><summary className="font-bold cursor-pointer text-indigo-700">{year} 年度法定費率與投保級距{rates?.healthVerified?'':'（健保待覆核）'}</summary>
+    const fixed=draft.employeeDeductionMode==='fixed';
 
-        <p className="text-xs text-gray-600">適用一般受僱者。勞／就保自付20%、雇主70%；健保自付30%、雇主60%。職災依本單位通知費率，員工不負擔。調整後需重新覆核未鎖定薪資。</p>
+    const preview=insuranceMonth(user,{},month,[{...draft,effectiveFrom:month+'-01'}],rates);
 
-        <div className="grid sm:grid-cols-3 gap-2">{INS_RATE_FIELDS.map(([k,label])=><label key={k} className="text-xs">{label}<input type="number" min="0" step="0.01" value={draft[k]??''} onChange={e=>set(k,e.target.value)} className="w-full border rounded p-2"/></label>)}</div>
+    return <details className="border rounded-xl p-3 bg-white space-y-3"><summary className="cursor-pointer font-bold text-indigo-700">每月員工自付額設定</summary>
 
-        {INS_GRADE_FIELDS.map(([k,label])=><label key={k} className="block text-xs">{label} 級距（逗號分隔）<textarea rows="2" className="w-full border rounded p-2" value={draft[k]} onChange={e=>set(k,e.target.value)}/></label>)}
+        <label className="block text-xs font-bold">生效月份<input type="month" className="block w-full border rounded p-2" value={month} onChange={e=>{if(e.target.value){setMonth(e.target.value);setDraft(getDraft(e.target.value));setMessage('');}}}/></label>
 
-        <label className="block text-xs">公告來源及版本<textarea className="w-full border rounded p-2" value={draft.sourceNote||''} onChange={e=>set('sourceNote',e.target.value)}/></label>
+        <label className="block text-xs font-bold">扣款方式<select className="w-full border rounded p-2" value={draft.employeeDeductionMode} onChange={e=>set('employeeDeductionMode',e.target.value)}><option value="fixed">固定自付額（依繳款單）</option><option value="grade">依投保級距自動試算</option></select></label>
 
-        <label className="block text-xs"><input type="checkbox" checked={!!draft.healthVerified} onChange={e=>set('healthVerified',e.target.checked)}/> 已核對該年度正式健保資料</label>
+        {fixed?<><p className="text-xs text-gray-500">填一次，每月自動扣除。勞保及就保若為合併金額，可填勞保欄、就保填 0。</p><div className="grid grid-cols-2 gap-2">{INS_REGULAR_ITEMS.map(([k,label])=><label key={k} className="text-xs font-bold">{label}<input type="number" min="0" step="1" className="w-full border rounded p-2" value={draft.monthlyAmounts[k]??0} onChange={e=>setAmount(k,e.target.value)}/></label>)}</div></>:<>
 
-        <button disabled={busy} onClick={save} className="bg-indigo-600 text-white rounded p-2 text-xs">儲存年度表</button>
+            <p className="text-xs text-gray-500">依實際申報級距計算，不依本薪猜測。</p>
+
+            <div className="flex flex-wrap gap-2 text-xs">{INS_COVERAGE.slice(0,4).map(([k,label])=><label key={k}><input type="checkbox" checked={!!draft[k]} onChange={e=>set(k,e.target.checked)}/> {label}</label>)}</div>
+
+            <div className="grid grid-cols-2 gap-2">{[['laborBase','勞保／就保級距','laborGrades'],['healthBase','健保級距','healthGrades'],['pensionBase','勞退級距','pensionGrades']].map(([k,label,list])=><label key={k} className="text-xs font-bold">{label}<select className="w-full border rounded p-2" value={draft[k]||''} onChange={e=>set(k,e.target.value)}><option value="">未設定</option>{draft[k]&&!rates?.[list]?.includes(Number(draft[k]))&&<option value={draft[k]}>{draft[k]}（舊級距）</option>}{(rates?.[list]||[]).map(v=><option key={v} value={v}>{v.toLocaleString('zh-TW')}</option>)}</select></label>)}<label className="text-xs font-bold">健保眷屬人數<input type="number" min="0" step="1" className="w-full border rounded p-2" value={draft.dependents??0} onChange={e=>set('dependents',e.target.value)}/></label><label className="text-xs font-bold">勞退自提率 0–6%<input type="number" min="0" max="6" step="0.01" className="w-full border rounded p-2" value={draft.selfRate??0} onChange={e=>set('selfRate',e.target.value)}/></label></div>
+
+            {rates&&!rates.healthVerified&&<p className="text-xs text-gray-500">2027 健保依健保署已公布的保費表草案試算。</p>}
+
+        </>}
+
+        <div className="flex items-center justify-between text-sm"><b>預計自付額 NT$ {INS_REGULAR_ITEMS.reduce((n,[k])=>n+preview.applied[k],0).toLocaleString('zh-TW')}</b><button disabled={busy} className="bg-indigo-600 text-white rounded p-2 text-xs" onClick={save}>{busy?'儲存中…':'儲存設定'}</button></div>
+
+        {message&&<p className="text-xs" role="status">{message}</p>}
+
+        <details className="text-xs text-gray-500"><summary className="cursor-pointer">歷史設定（{history.length} 筆）</summary>{[...history].sort((a,b)=>b.effectiveFrom.localeCompare(a.effectiveFrom)||b.createdAt-a.createdAt).map(x=><div key={x.id} className="border-t py-1">{x.effectiveFrom.slice(0,7)}｜{x.employeeDeductionMode==='fixed'?'固定自付 '+INS_REGULAR_ITEMS.reduce((n,[k])=>n+wholeMoney(x.monthlyAmounts?.[k]),0).toLocaleString('zh-TW')+' 元':'級距試算'}</div>)}</details>
 
     </details>;
 
 };
 
-const InsurancePayrollPanel=({user,record,summary,month,update,db,appId,actor,history,ratesByYear,money})=>{
+const InsurancePayrollPanel=({user,record,summary,month,update,db,appId,actor,history,ratesByYear,money,onPending})=>{
 
     const ins=summary.insurance;
 
-    const field=(k,value)=>update(user.uid,k,value);
+    const override=(k,v)=>update(user.uid,'insuranceOverrides.'+k,v);
 
-    const override=(k,v)=>field('insuranceOverrides.'+k,v);
+    const [edit,setEdit]=useState(false);
 
-    // key on the user/month isolates unsaved input between months. onBlur to avoid writes every keystroke.
+    return <div className="border rounded-xl p-3 bg-sky-50 space-y-2">
 
-    const num=(k,placeholder='')=><input key={k+'-'+String(record[k]??'')} type="number" min="0" step="1" placeholder={placeholder} className="border rounded p-2 w-full" defaultValue={record[k]??''} onBlur={e=>{if(e.target.value!==String(record[k]??''))field(k,e.target.value);}}/>;
+        <div className="flex justify-between font-bold text-sm"><span>員工自付扣款</span><span>-{money(ins.employeeTotal)}</span></div>
 
-    return <div className="border rounded-xl p-3 bg-sky-50 space-y-3">
+        {INS_EMP_ITEMS.filter(([k])=>INS_REGULAR_ITEMS.some(([a])=>a===k)||ins.applied[k]>0).map(([k,label])=><div key={k} className="flex justify-between text-xs"><span>{label}</span><b>{money(ins.applied[k])}</b></div>)}
 
-        <div className="flex justify-between font-bold text-sm"><span>法定扣項（員工）</span><span>-{money(ins.employeeTotal)}</span></div>
+        <p className="text-xs text-gray-500">{ins.profile?(ins.fixed?'固定自付額':'級距試算')+'｜自動帶入'+(ins.hasMonthlyOverride?'，本月有調整':''):(ins.hasMonthlyOverride?'本月手動金額':'尚未設定，預設不扣款')}{ins.partial||ins.changed?'｜非全月或月中異動，可依實際帳單調整':''}</p>
 
-        <InsuranceProfileEditor key={user.uid+'-'+history.length} user={user} history={history} actor={actor} db={db} appId={appId} ratesByYear={ratesByYear}/>
+        {ins.profile&&!ins.fixed&&!statutoryRateFor(month.slice(0,4),ratesByYear)&&<p className="text-xs text-gray-500">本年度尚無試算資料，請設定固定自付額或調整本月金額。</p>}
 
-        <p className="text-xs">{ins.profile?'本月適用投保設定：'+ins.profile.effectiveFrom:'尚無本月投保設定'}｜{ins.partial||ins.changed?'月中異動：須依帳單確認':'全月試算'}</p>
+        {ins.profile?.employeeDeductionMode!=='fixed'&&ins.profile&&month.slice(0,4)==='2027'&&!statutoryRateFor('2027',ratesByYear)?.healthVerified&&<p className="text-xs text-gray-500">健保暫依署方已公布草案試算，實際帳單可直接調整。</p>}
 
-        <div className="grid grid-cols-2 gap-2 text-xs">
+        <InsuranceProfileEditor key={user.uid+'-'+month} user={user} history={history} actor={actor} db={db} appId={appId} ratesByYear={ratesByYear} initialMonth={month} onPending={onPending}/>
 
-            <label>勞／就／職災計費天數（0–30）{num('laborDays','30')}</label>
+        <button className="text-xs font-bold text-indigo-700" onClick={()=>setEdit(!edit)}>{edit?'收起本月金額調整':'只調整本月扣款'}</button>
 
-            <label>勞退計費天數（0–30）{num('pensionDays','30')}</label>
-
-            <label>本單位當月健保<select className="w-full border rounded p-2" value={record.healthCharged||''} onChange={e=>field('healthCharged',e.target.value)}><option value="">預設全月（需覆核）</option><option value="yes">計收</option><option value="no">不計收</option></select></label>
-
-            <label>個人補充保費計費所得（無填0）{num('supplementBase','依實際給付核定')}</label>
-
-        </div>
-
-        <div className="text-xs text-gray-500">空白＝自動試算；輸入0＝明確不扣。所得稅請依扣繳資料輸入實際金額。補充保費按已核定計費所得計算，避免獎金重複扣取。</div>
-
-        <div className="grid grid-cols-[1fr,auto,100px] gap-1 items-center text-xs"><b>扣項</b><b>本月金額</b><b>帳單覆寫</b>{INS_EMP_ITEMS.map(([k,label])=><React.Fragment key={k}><span>{label}</span><b>{money(ins.applied[k])}</b><input key={k+'-'+String(record.insuranceOverrides?.[k]??'')} type="number" min="0" step="1" placeholder={String(ins.auto[k])} defaultValue={record.insuranceOverrides?.[k]??''} onBlur={e=>{if(e.target.value!==String(record.insuranceOverrides?.[k]??''))override(k,e.target.value);}} className="w-full border rounded p-1"/></React.Fragment>)}</div>
-
-        <div className="border-t pt-3 font-bold text-sm">雇主負擔（不自員工薪資扣除）</div>
-
-        <div className="grid grid-cols-[1fr,auto,100px] gap-1 items-center text-xs">{INS_COMPANY_ITEMS.map(([k,label])=><React.Fragment key={k}><span>{label}</span><b>{money(ins.applied[k])}</b><input key={k+'-'+String(record.insuranceOverrides?.[k]??'')} type="number" min="0" step="1" placeholder={String(ins.auto[k])} defaultValue={record.insuranceOverrides?.[k]??''} onBlur={e=>{if(e.target.value!==String(record.insuranceOverrides?.[k]??''))override(k,e.target.value);}} className="w-full border rounded p-1"/></React.Fragment>)}</div>
-
-        <label className="text-xs block">帳單覆寫原因<textarea key={String(record.insuranceOverrideReason||'')} defaultValue={record.insuranceOverrideReason||''} onBlur={e=>{if(e.target.value!==String(record.insuranceOverrideReason||''))field('insuranceOverrideReason',e.target.value);}} className="w-full border rounded p-2"/></label>
-
-        <div className="text-xs font-bold">雇主保費／勞退：{money(ins.employerTotal)}｜個人用人成本（未含公司補充保費）：{money(summary.companyCost)}</div>
-
-        {ins.issues.length>0&&<ul className="text-xs text-amber-800 list-disc pl-4">{ins.issues.map(x=><li key={x}>{x}</li>)}</ul>}
-
-        {ins.reviewed?<p className="text-xs font-bold text-emerald-700">已覆核／歷史相容</p>:<button disabled={!!ins.issues.length} className="bg-indigo-600 disabled:bg-gray-300 text-white p-2 rounded text-xs" onClick={()=>{if(window.confirm('確認本月實際帳單、稅額、扣項及舊其他扣款均已核對，沒有重複扣除？'))field('insuranceReviewKey',ins.fingerprint);}}>確認法定扣項與雇主負擔</button>}
+        {edit&&<div className="grid grid-cols-2 gap-2 text-xs"><p className="col-span-2 text-gray-500">輸入實際金額，離開欄位即儲存。留空＝自動帶入，0＝本月不扣。</p>{INS_EMP_ITEMS.map(([k,label])=><label key={k}>{label}<input key={k+'-'+String(record.insuranceOverrides?.[k]??'')} type="number" min="0" step="1" className="w-full border rounded p-2" placeholder={String(ins.auto[k])} defaultValue={record.insuranceOverrides?.[k]??''} onBlur={e=>{if(e.target.value!==String(record.insuranceOverrides?.[k]??''))override(k,e.target.value);}}/></label>)}</div>}
 
     </div>;
 
@@ -6770,11 +6710,9 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
     const [monthRevision,setMonthRevision]=useState(0);
 
-    const [companyInput,setCompanyInput]=useState({});
-
-    const [companySnapshot,setCompanySnapshot]=useState(null);
-
     const [savingPayroll,setSavingPayroll]=useState(false);
+
+    const [pendingCount,setPendingCount]=useState(0);
 
     const pendingPayrollWrites=useRef(0);
 
@@ -6846,10 +6784,6 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
                 setPayrollData(data.records || {});
 
-                setCompanyInput(data.companyInput||{});
-
-                setCompanySnapshot(data.companyCostSnapshot||null);
-
                 setMonthRevision(data.updatedAt||0);
 
                 setLoadedMonth(targetMonth);
@@ -6865,10 +6799,6 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
             } else {
 
                 setPayrollData({});
-
-                setCompanyInput({});
-
-                setCompanySnapshot(null);
 
                 setMonthRevision(0);
 
@@ -6934,9 +6864,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
         let previous=null;
 
-        if(field==='insuranceReviewKey'&&pendingPayrollWrites.current)return alert('資料儲存中，請稍後重新覆核。');
-
-        pendingPayrollWrites.current++;
+        pendingPayrollWrites.current++;setPendingCount(pendingPayrollWrites.current);
 
         setPayrollData(old=>({...old,[uid]:{...(old[uid]||{}),...(field.startsWith('insuranceOverrides.')?{insuranceOverrides:{...(old[uid]?.insuranceOverrides||{}),[field.split('.')[1]]:value}}:{[field]:value})}}));
 
@@ -6968,35 +6896,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
         }catch(e){alert('儲存失敗：'+e.message);try{const snap=await getDoc(ref);if(activeMonthRef.current===targetMonth)setPayrollData(snap.exists()?snap.data().records||{}:{});}catch(_){}}
 
-        finally{pendingPayrollWrites.current--;}
-
-    };
-
-    const updateCompanyInput=async(key,value)=>{
-
-        if(!isSuperAdmin||loadedMonth!==targetMonth||savingPayroll||payrollStatus==='locked')return;
-
-        if(key!=='reason'&&value!==''&&!hasInput(value))return alert('請輸入非負金額');
-
-        const ref=doc(db,'artifacts',appId,'public','data','payrolls',targetMonth);
-
-        pendingPayrollWrites.current++;
-
-        try{
-
-            await runTransaction(db,async tx=>{
-
-                const snap=await tx.get(ref), data=snap.exists()?snap.data():{};
-
-                if(data.status==='locked')throw Error('本月已鎖定');
-
-                tx.set(ref,{companyInput:{[key]:value},status:'draft',updatedAt:Math.max(Date.now(),Number(data.updatedAt||0)+1)},{merge:true});
-
-            });
-
-            await writeAuditLog({db,appId,actor:currentUserInfo,action:'company_cost_change',targetType:'payroll',targetId:targetMonth,detail:{key,value}});
-
-        }catch(e){alert('儲存失敗：'+e.message);}finally{pendingPayrollWrites.current--;}
+        finally{pendingPayrollWrites.current--;setPendingCount(pendingPayrollWrites.current);}
 
     };
 
@@ -7026,13 +6926,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
             if(!insuranceLoaded)return alert(insuranceError||'投保資料尚未讀取完成');
 
-            const pending=payrollEmployees().filter(u=>!getPayrollSummary(u,payrollData[u.uid]||{},targetMonth).insurance.reviewed);
-
             if(payrollEmployees().some(u=>getPayrollSummary(u,payrollData[u.uid]||{},targetMonth).netPay<0))return alert('實領為負數，請逐項核對扣項與本月薪資。');
-
-            if(pending.length)return alert('請先逐一覆核法定扣項及雇主負擔：'+pending.map(u=>u.name).join('、'));
-
-            if(targetMonth>='2026-12'&&!companyCostSummary().supplementReady)return alert('請確認公司補充保費基礎或帳單金額（無填0；覆寫須填原因）。');
 
         }
 
@@ -7102,7 +6996,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
             records: payrollData,
 
-            ...(isLocking ? { publishedPayslips, companyCostSnapshot:companyCostSummary(), insuranceSnapshot:Object.fromEntries(payrollEmployees().map(u=>{const i=getPayrollSummary(u,payrollData[u.uid]||{},targetMonth).insurance;return [u.uid,{profile:i.profile,auto:i.auto,applied:i.applied,reviewKey:i.fingerprint,rates:statutoryRateFor(targetMonth.slice(0,4),ratesByYear)}];})) } : {}),
+            ...(isLocking ? { publishedPayslips, insuranceSnapshot:Object.fromEntries(payrollEmployees().map(u=>{const i=getPayrollSummary(u,payrollData[u.uid]||{},targetMonth).insurance;return [u.uid,{profileId:i.profile?.id||'',mode:i.fixed?'fixed':'grade',auto:Object.fromEntries(INS_EMP_ITEMS.map(([k])=>[k,i.auto[k]])),applied:Object.fromEntries(INS_EMP_ITEMS.map(([k])=>[k,i.applied[k]])),year:targetMonth.slice(0,4)}];})) } : {}),
 
             status: nextStatus,
 
@@ -7580,20 +7474,6 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
  
 
-    const companyCostSummary=()=>{
-
-        const rows=payrollEmployees().map(u=>{const s=getPayrollSummary(u,payrollData[u.uid]||{},targetMonth);return {uid:u.uid,name:u.name||'',wageCost:s.grossPay-s.attendanceTotal,employer:s.insurance.employerTotal,employerItems:Object.fromEntries(INS_COMPANY_ITEMS.map(([k])=>[k,s.insurance.applied[k]])),cost:s.companyCost,reviewed:s.insurance.reviewed};});
-
-        const rates=statutoryRateFor(targetMonth.slice(0,4),ratesByYear);
-
-        const supplement=hasInput(companyInput.override)?wholeMoney(companyInput.override):wholeMoney(Number(companyInput.base||0)*Number(rates?.supplementRate||0)/100);
-
-        const supplementReady=hasInput(companyInput.override)?!!String(companyInput.reason||'').trim():hasInput(companyInput.base)&&!!rates&&(rates.healthVerified||Number(companyInput.base)===0);
-
-        return {rows,supplement,supplementReady,total:rows.reduce((n,x)=>n+x.cost,0)+supplement,complete:rows.every(x=>x.reviewed)&&supplementReady,companyInput:{...companyInput}};
-
-    };
-
     const availableUsers = useMemo(() => {
 
         return users.filter(user => showResigned ? true : !hasExited(user)||!!publishedSlips[user.uid]||!!payrollData[user.uid]);
@@ -7718,15 +7598,17 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
                         <span className={`text-xs font-black px-3 py-2 rounded-lg border ${payrollStatus === 'locked' ? 'bg-red-500/20 text-red-100 border-red-300/50' : payrollStatus === 'confirmed' ? 'bg-amber-400/20 text-amber-100 border-amber-300/50' : 'bg-white/10 text-white border-white/20'}`}>目前：{getPayrollStatusLabel()}</span>
 
-                        {payrollStatus === 'draft' && <button onClick={() => changePayrollStatus('confirmed')} disabled={!isSuperAdmin} className={`text-xs font-black px-3 py-2 rounded-lg ${isSuperAdmin ? 'bg-amber-400 text-amber-950 hover:bg-amber-300' : 'bg-slate-600 text-slate-300 cursor-not-allowed'}`}>① 確認結算</button>}
+                        {payrollStatus === 'draft' && <button onClick={() => changePayrollStatus('confirmed')} disabled={!isSuperAdmin||!insuranceLoaded||loadedMonth!==targetMonth||savingPayroll||pendingCount>0} className={`text-xs font-black px-3 py-2 rounded-lg ${isSuperAdmin ? 'bg-amber-400 text-amber-950 hover:bg-amber-300' : 'bg-slate-600 text-slate-300 cursor-not-allowed'}`}>① 確認結算</button>}
 
-                        {payrollStatus === 'confirmed' && <button onClick={() => changePayrollStatus('locked')} disabled={!isSuperAdmin} className={`text-xs font-black px-3 py-2 rounded-lg ${isSuperAdmin ? 'bg-red-500 text-white hover:bg-red-400' : 'bg-slate-600 text-slate-300 cursor-not-allowed'}`}>② 鎖定薪資</button>}
+                        {payrollStatus === 'confirmed' && <button onClick={() => changePayrollStatus('locked')} disabled={!isSuperAdmin||!insuranceLoaded||loadedMonth!==targetMonth||savingPayroll||pendingCount>0} className={`text-xs font-black px-3 py-2 rounded-lg ${isSuperAdmin ? 'bg-red-500 text-white hover:bg-red-400' : 'bg-slate-600 text-slate-300 cursor-not-allowed'}`}>② 鎖定薪資</button>}
 
                         {payrollStatus === 'locked' && <button onClick={() => changePayrollStatus('draft')} disabled={!isSuperAdmin} className={`text-xs font-black px-3 py-2 rounded-lg ${isSuperAdmin ? 'bg-white text-red-700 hover:bg-red-50' : 'bg-slate-600 text-slate-300 cursor-not-allowed'}`}>解除鎖定</button>}
 
                     </div>
 
                 </div>
+
+                {isSuperAdmin&&payrollStatus!=='locked'&&(!insuranceLoaded||loadedMonth!==targetMonth||savingPayroll||pendingCount>0)&&<div className="text-xs text-slate-200">{insuranceError|| (pendingCount>0||savingPayroll?'儲存中…':'讀取資料中…')}</div>}
 
                 {!isSuperAdmin && <div className="text-[11px] font-bold text-amber-200">目前登入帳號非管理員，可查看薪資資料，但不可確認、鎖定或解除鎖定。</div>}
 
@@ -7815,16 +7697,6 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
  
 
             {insuranceError&&<div className="border border-red-200 bg-red-50 p-3 text-red-700">{insuranceError}</div>}
-
-            {isSuperAdmin&&payrollStatus!=='locked'&&insuranceLoaded&&<InsuranceRateEditor key={targetMonth.slice(0,4)+'-'+(statutoryRateFor(targetMonth.slice(0,4),ratesByYear)?.updatedAt||0)} year={targetMonth.slice(0,4)} rates={statutoryRateFor(targetMonth.slice(0,4),ratesByYear)} actor={currentUserInfo} db={db} appId={appId}/>}
-
-            {isSuperAdmin&&loadedMonth===targetMonth&&(()=>{const c=payrollStatus==='locked'?companySnapshot:companyCostSummary();return <details className="bg-white border rounded-xl p-4 space-y-3"><summary className="font-bold cursor-pointer text-indigo-700">公司人事成本（僅管理員）{c?'｜'+formatMoney(c.total):''}</summary>
-
-                {payrollStatus!=='locked'&&<><p className="text-xs text-gray-600">全門市當月可結算員工，不受上方篩選影響。包含應發薪資扣除未出勤、福利核銷及雇主保費／勞退；不含未登錄的營運成本。</p><div className="grid sm:grid-cols-3 gap-2">
-
-                {[['base','公司補充保費計費差額（無填0）'],['override','實際公司補充保費覆寫'],['reason','覆寫原因']].map(([k,label])=><label className="text-xs" key={k}>{label}<input key={k+'-'+String(companyInput[k]??'')} type={k==='reason'?'text':'number'} min="0" defaultValue={companyInput[k]??''} onBlur={e=>{if(e.target.value!==String(companyInput[k]??''))updateCompanyInput(k,e.target.value);}} className="w-full border rounded p-2"/></label>)}</div><p className="text-xs text-gray-500">公司補充保費依實際給付薪資所得總額與投保金額總額差額核對，不以單一員工估算。</p></>}
-
-                {c?<><div className="space-y-2">{c.rows.map(x=><div key={x.uid} className="border-b py-2 text-xs"><div className="flex justify-between font-bold"><span>{x.name} {x.reviewed?'':'（待覆核）'}</span><span>{formatMoney(x.cost)}</span></div><p>薪資福利 {formatMoney(x.wageCost)}｜雇主保費及勞退 {formatMoney(x.employer)}</p>{INS_COMPANY_ITEMS.map(([k,label])=><span key={k} className="mr-3">{label} {formatMoney(x.employerItems?.[k])}</span>)}</div>)}</div><div className="text-sm">公司補充保費：{formatMoney(c.supplement)}</div><div className="font-bold text-lg">{c.complete?'已覆核成本':'暫估成本（有待確認）'}：{formatMoney(c.total)}</div></>:<p className="text-xs text-amber-700">舊月份無成本快照，不重新計算。</p>}</details>;})()}
 
             {loadedMonth!==targetMonth?<div className="p-4">讀取月份中…</div>:displayedUsers.length === 0 ? (
 
@@ -8076,7 +7948,7 @@ const PayrollView = ({ users, currentDate, db, appId, gasReceipts, shifts = {}, 
 
                             <div className="space-y-3">
 
-                                {insuranceLoaded&&<InsurancePayrollPanel key={targetMonth+'-'+user.uid} user={user} record={record} summary={summary} month={targetMonth} update={updatePayroll} db={db} appId={appId} actor={currentUserInfo} history={profiles[user.uid]||[]} ratesByYear={ratesByYear} money={formatMoney}/>}
+                                {insuranceLoaded&&<InsurancePayrollPanel key={targetMonth+'-'+user.uid} user={user} record={record} summary={summary} month={targetMonth} update={updatePayroll} db={db} appId={appId} actor={currentUserInfo} history={profiles[user.uid]||[]} ratesByYear={ratesByYear} money={formatMoney} onPending={delta=>{pendingPayrollWrites.current+=delta;setPendingCount(pendingPayrollWrites.current);}}/>}
 
                                 <div className="bg-white border rounded-xl overflow-hidden">
 
@@ -9204,7 +9076,7 @@ const SettingsView = ({ users = {}, currentUserInfo, inventoryItems = [], shiftT
 
                         </div>
 
-                        {isSuperAdmin&&(insuranceLoaded?<InsuranceProfileEditor key={u.uid+'-'+(profiles[u.uid]||[]).length} user={u} history={profiles[u.uid]||[]} actor={currentUserInfo} db={db} appId={appId} ratesByYear={ratesByYear}/>:<p className="text-xs text-amber-700">{insuranceError||'正在讀取投保設定'}</p>)}
+                        {isSuperAdmin&&(insuranceLoaded?<InsuranceProfileEditor key={u.uid} user={u} history={profiles[u.uid]||[]} actor={currentUserInfo} db={db} appId={appId} ratesByYear={ratesByYear}/>:<p className="text-xs text-amber-700">{insuranceError||'正在讀取投保設定'}</p>)}
 
                         <div className="flex gap-3 justify-end pt-2">
 
